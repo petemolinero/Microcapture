@@ -6,11 +6,13 @@ publish = false
 description = "A dual USB microscope viewer for Windows"
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1"
 dirs = "6"
-eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts", "persistence"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 png = "0.18"
+rfd = { version = "0.15", default-features = false }
 rustfft = "6"
 windows = { version = "0.61", features = [
     "Win32_Media_MediaFoundation",

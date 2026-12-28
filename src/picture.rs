@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::theme::colors;
 use anyhow::{Context, Result};
 use eframe::egui::{Color32, ColorImage, Pos2, Vec2, emath::Rot2, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,17 @@ impl Orientation {
             2 => pos2(1.0 - x, 1.0 - p.y),
             _ => pos2(1.0 - p.y, x),
         }
+    }
+
+    /// The reverse of `source`.
+    pub fn shown(self, q: Pos2) -> Pos2 {
+        let p = match self.turns % 4 {
+            0 => q,
+            1 => pos2(1.0 - q.y, q.x),
+            2 => pos2(1.0 - q.x, 1.0 - q.y),
+            _ => pos2(q.y, 1.0 - q.x),
+        };
+        pos2(if self.mirror { 1.0 - p.x } else { p.x }, p.y)
     }
 }
 
@@ -88,6 +100,50 @@ impl Alignment {
         pos2(0.5, 0.5) + from_center / b
     }
 
+    /// Resizes and turns B about a point on A, given relative to the middle
+    /// of A in widths of A.
+    pub fn about(self, point: Vec2, by: f32, degrees: f32) -> Self {
+        let scale = (self.scale * by).clamp(0.05, 20.0);
+        let by = scale / self.scale;
+        let turn = Rot2::from_angle(degrees.to_radians());
+        let offset = point + turn * (Vec2::from(self.offset) - point) * by;
+        Self {
+            offset: offset.into(),
+            scale,
+            degrees: upright(self.degrees + degrees),
+        }
+    }
+
+    /// Keeps B in place on A when A is turned clockwise. `a` is A before.
+    pub fn with_a_turned(self, b: Vec2, a: Vec2) -> Self {
+        let turned = vec2(a.y, a.x);
+        let offset = Vec2::from(self.offset) * a.x / turned.x;
+        Self {
+            offset: [-offset.y, offset.x],
+            scale: self.scale * fit(b, a) / fit(b, turned),
+            degrees: upright(self.degrees + 90.0),
+        }
+    }
+
+    /// Keeps B in place on A when B is turned clockwise. `b` is B before.
+    pub fn with_b_turned(self, b: Vec2, a: Vec2) -> Self {
+        Self {
+            scale: self.scale * fit(b, a) / fit(vec2(b.y, b.x), a),
+            degrees: upright(self.degrees - 90.0),
+            ..self
+        }
+    }
+
+    /// Part of the way to another alignment, the short way around.
+    pub fn toward(self, other: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            offset: [0, 1].map(|i| mix(self.offset[i], other.offset[i])),
+            scale: mix(self.scale.ln(), other.scale.ln()).exp(),
+            degrees: self.degrees + upright(other.degrees - self.degrees) * t,
+        }
+    }
+
     /// The same physical alignment once A and B have traded places.
     pub fn swapped(self, b: Vec2, a: Vec2) -> Self {
         let scale = self.scale * fit(b, a);
@@ -98,6 +154,11 @@ impl Alignment {
             degrees: -self.degrees,
         }
     }
+}
+
+/// The same angle between -180 and 180.
+fn upright(degrees: f32) -> f32 {
+    (degrees + 180.0).rem_euclid(360.0) - 180.0
 }
 
 /// Which microscope is visible at a position on A (0..1).
@@ -142,6 +203,10 @@ fn render(size: Vec2, mut color: impl FnMut(Pos2) -> [f32; 3]) -> ColorImage {
     }
 }
 
+fn plain(color: Color32) -> [f32; 3] {
+    [color.r(), color.g(), color.b()].map(f32::from)
+}
+
 /// Stretches or flattens each color around its average, which keeps the
 /// overall brightness and tint of the picture.
 pub fn with_contrast(image: &ColorImage, contrast: f32) -> ColorImage {
@@ -181,6 +246,7 @@ pub fn combined(
     onion: f32,
 ) -> ColorImage {
     let (a_size, b_size) = (a_turn.size(a.size), b_turn.size(b.size));
+    let beyond = plain(colors().backdrop);
     render(a_size, |p| {
         let side = |shows_b| if shows_b { 1.0 - onion } else { onion };
         let amount = match mix {
@@ -195,7 +261,7 @@ pub fn combined(
             // Beyond B's edge A shows through, unless the split is opaque.
             false if see_through => sample(a, a_turn.source(p)),
             _ if amount == 0.0 => sample(a, a_turn.source(p)),
-            false => [0.0; 3],
+            false => beyond,
             true => {
                 let front = sample(b, b_turn.source(on_b));
                 if amount == 1.0 {
@@ -208,11 +274,74 @@ pub fn combined(
     })
 }
 
+/// A and B next to each other, equally tall. Also returns where B starts.
+pub fn side_by_side(
+    (a, a_turn): (&ColorImage, Orientation),
+    (b, b_turn): (&ColorImage, Orientation),
+) -> (ColorImage, usize) {
+    const GAP: f32 = 12.0;
+    let (a_size, b_size) = (a_turn.size(a.size), b_turn.size(b.size));
+    let height = a_size.y.max(b_size.y);
+    let widths = [a_size, b_size].map(|s| (s.x * height / s.y).round());
+    let total = vec2(widths[0] + GAP + widths[1], height);
+    let between = plain(colors().panel);
+    let image = render(total, |p| {
+        let x = p.x * total.x;
+        if x < widths[0] {
+            sample(a, a_turn.source(pos2(x / widths[0], p.y)))
+        } else if x >= widths[0] + GAP {
+            let x = x - widths[0] - GAP;
+            sample(b, b_turn.source(pos2(x / widths[1], p.y)))
+        } else {
+            between
+        }
+    });
+    (image, (widths[0] + GAP) as usize)
+}
+
+/// A small copy for a preview, at most `longest` pixels on a side.
+pub fn thumbnail(image: &ColorImage, longest: f32) -> ColorImage {
+    let size = vec2(image.size[0] as f32, image.size[1] as f32);
+    let size = size * (longest / size.max_elem()).min(1.0);
+    render(size, |p| {
+        // Averaging a few samples keeps thin lines from flickering away.
+        let mut sum = [0.0; 3];
+        for i in 0..9 {
+            let step = vec2((i % 3) as f32 - 1.0, (i / 3) as f32 - 1.0) / 3.0;
+            let c = sample(image, p + step / size);
+            (0..3).for_each(|k| sum[k] += c[k] / 9.0);
+        }
+        sum
+    })
+}
+
+pub fn load(path: &Path) -> Result<ColorImage> {
+    let image = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()?
+        .into_rgb8();
+    let size = [image.width() as usize, image.height() as usize];
+    anyhow::ensure!(size[0] >= 16 && size[1] >= 16, "The picture is too small");
+    Ok(ColorImage::from_rgb(size, &image))
+}
+
 pub fn folder() -> PathBuf {
     dirs::picture_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_default()
         .join("Microcapture")
+}
+
+pub fn date() -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t = unsafe { GetLocalTime() };
+    let month = MONTHS[(t.wMonth as usize).clamp(1, 12) - 1];
+    format!(
+        "{} {month} {}, {:02}:{:02}",
+        t.wDay, t.wYear, t.wHour, t.wMinute
+    )
 }
 
 /// A date-stamped file name that Windows accepts, whatever the scope is called.
@@ -280,6 +409,58 @@ mod tests {
     }
 
     #[test]
+    fn positions_go_to_the_camera_image_and_back() {
+        for i in 0..8 {
+            let turn = Orientation {
+                turns: i % 4,
+                mirror: i >= 4,
+            };
+            let p = pos2(0.2, 0.7);
+            assert!((turn.shown(turn.source(p)) - p).length() < 1e-6, "{turn:?}");
+        }
+    }
+
+    #[test]
+    fn turning_a_picture_keeps_the_alignment() {
+        let start = Alignment {
+            offset: [0.1, -0.2],
+            scale: 0.8,
+            degrees: 130.0,
+        };
+        let (a, b) = (vec2(1280.0, 960.0), vec2(600.0, 800.0));
+        let mut quarter = Orientation::default();
+        quarter.rotate();
+        let turned = |v: Vec2| vec2(v.y, v.x);
+        for p in [pos2(0.1, 0.2), pos2(0.9, 0.6)] {
+            let before = start.place(p, b, a);
+            let now = start.with_a_turned(b, a).place(p, b, turned(a));
+            assert!((quarter.source(now) - before).length() < 1e-4);
+            let shown = quarter.shown(p);
+            let now = start.with_b_turned(b, a).place(shown, turned(b), a);
+            assert!((now - before).length() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn resizing_about_a_point_leaves_it_in_place() {
+        let start = Alignment {
+            offset: [0.1, -0.2],
+            scale: 0.8,
+            degrees: 170.0,
+        };
+        let (a, b) = (vec2(1280.0, 960.0), vec2(800.0, 600.0));
+        let p = pos2(0.3, 0.6);
+        let on_a = (start.place(p, b, a) - pos2(0.5, 0.5)) * a / a.x;
+        let moved = start.about(on_a, 1.5, 40.0);
+        assert!((moved.place(p, b, a) - start.place(p, b, a)).length() < 1e-4);
+        assert!((moved.degrees + 150.0).abs() < 1e-3);
+        // Halfway from 170 to -150 is 190, not 10.
+        let half = start.toward(moved, 0.5);
+        assert!((half.degrees - 190.0).abs() < 1e-3);
+        assert_eq!(start.toward(moved, 0.0), start);
+    }
+
+    #[test]
     fn splits_put_a_first() {
         let (a, b) = (picture([4, 2], &[10; 8]), picture([4, 2], &[20; 8]));
         let up = Orientation::default();
@@ -326,7 +507,8 @@ mod tests {
             ..centered
         };
         assert_eq!(mix(moved, half, 0.2), [120, 120, 180, 100]);
-        assert_eq!(mix(moved, half, 0.0), [100, 100, 200, 0]);
+        let empty = colors().backdrop.r();
+        assert_eq!(mix(moved, half, 0.0), [100, 100, 200, empty]);
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub struct Scope {
     pub name: String,
     pub orientation: Orientation,
     pub size: Option<[usize; 2]>,
+    /// What the whole width of the camera image shows, in millimeters.
+    pub wide_mm: Option<f32>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -30,6 +32,8 @@ pub enum Reveal {
     LeftRight,
     TopBottom,
     Blend,
+    /// Alternates between the two.
+    Blink,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +53,14 @@ pub struct Settings {
     /// Applied to both pictures; 1 leaves them as they are.
     pub contrast: f32,
     pub alignment: Alignment,
+    /// Seconds between the two when blinking.
+    pub blink: f32,
+    /// Live feeds zoom and pan together.
+    pub linked: bool,
+    /// Saved comparisons say what they show.
+    pub caption: bool,
+    /// The dark look, instead of the light one.
+    pub dark: bool,
     /// Auto-align only looks at this color, corrected for the lighting.
     pub align_color: Option<[u8; 3]>,
 }
@@ -65,25 +77,43 @@ impl Default for Settings {
             onion_strength: 0.3,
             contrast: 1.0,
             alignment: Alignment::default(),
+            blink: 0.6,
+            linked: false,
+            caption: true,
+            dark: false,
             align_color: None,
         }
     }
 }
 
+pub fn folder() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("Microcapture"))
+}
+
 fn path() -> Option<PathBuf> {
-    Some(
-        dirs::config_dir()?
-            .join("Microcapture")
-            .join("settings.json"),
-    )
+    Some(folder()?.join("settings.json"))
 }
 
 impl Settings {
     pub fn load() -> Self {
-        path()
+        let mut settings: Self = path()
             .and_then(|p| fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.forget_files();
+        settings
+    }
+
+    /// Opened pictures last for one session; the microscopes then return.
+    fn forget_files(&mut self) {
+        let had = self.slots.iter().flatten().any(|link| is_file(link));
+        if had {
+            for slot in &mut self.slots {
+                *slot = slot.take().filter(|link| !is_file(link));
+            }
+            self.alignment = Alignment::default();
+        }
+        self.scopes.retain(|link, _| !is_file(link));
     }
 
     pub fn save(&self) -> Result<()> {
@@ -106,6 +136,23 @@ impl Settings {
                 },
                 ..Scope::default()
             })
+    }
+}
+
+const FILE: &str = "file:";
+
+/// Whether a link stands for an opened picture instead of a camera.
+pub fn is_file(link: &str) -> bool {
+    link.starts_with(FILE)
+}
+
+/// A stand-in device for a picture opened from disk.
+pub fn file_device(path: &std::path::Path) -> Device {
+    let name = path.file_stem().unwrap_or(path.as_os_str());
+    Device {
+        name: name.to_string_lossy().into_owned(),
+        link: format!("{FILE}{}", path.display()),
+        port: None,
     }
 }
 
@@ -166,6 +213,21 @@ mod tests {
             [None, Some("y".into())]
         );
         assert_eq!(links([Some("x"), Some("x")], &all), some("x", "y"));
+    }
+
+    #[test]
+    fn opened_pictures_are_forgotten() {
+        let mut settings = Settings::default();
+        let picture = file_device(std::path::Path::new(r"C:\old sample.png"));
+        assert_eq!(picture.name, "old sample");
+        settings.scope(&picture);
+        settings.scope(&device("USB Microscope", "x"));
+        settings.slots = [Some("x".into()), Some(picture.link)];
+        settings.alignment.degrees = 20.0;
+        settings.forget_files();
+        assert_eq!(settings.slots, [Some("x".into()), None]);
+        assert_eq!(settings.scopes.len(), 1);
+        assert_eq!(settings.alignment, Alignment::default());
     }
 
     #[test]

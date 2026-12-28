@@ -1,0 +1,328 @@
+//! Drawing pictures: zoom, labels, the divider and the ruler.
+use std::time::Instant;
+
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Mesh, Painter, PointerButton, Pos2, Rect, Response,
+    Sense, Shape, Stroke, TextureHandle, Ui, Vec2, pos2,
+    text::{LayoutJob, TextWrapping},
+    vec2,
+};
+
+use crate::{
+    caption,
+    picture::{self, Orientation},
+    settings::Reveal,
+    theme::{COLORS, badge, colors, ease, knob, strong},
+};
+
+pub const WHOLE: Rect = Rect {
+    min: Pos2::ZERO,
+    max: pos2(1.0, 1.0),
+};
+
+/// Space between the edge of a picture and what floats over it.
+pub const INSET: f32 = 12.0;
+
+/// Magnification of the picture on screen; does not change what is saved.
+#[derive(Clone, Copy)]
+pub struct Zoom {
+    pub factor: f32,
+    /// Which point of the picture is centered, relative to its middle.
+    pan: Vec2,
+    /// On the way back to the whole picture.
+    leaving: Option<(f32, Vec2, Instant)>,
+}
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Self {
+            factor: 1.0,
+            pan: Vec2::ZERO,
+            leaving: None,
+        }
+    }
+}
+
+impl Zoom {
+    pub fn canvas(self, viewport: Rect, picture: Vec2) -> Rect {
+        let size = picture * picture::fit(picture, viewport.size()) * self.factor;
+        Rect::from_center_size(viewport.center() - self.pan * size, size)
+    }
+
+    fn zoom_at(&mut self, by: f32, pointer: Pos2, viewport: Rect, picture: Vec2) {
+        self.leaving = None;
+        let before = self.canvas(viewport, picture).size();
+        self.factor = (self.factor * by).clamp(1.0, 20.0);
+        let after = self.canvas(viewport, picture).size();
+        let from_center = pointer - viewport.center();
+        self.pan += from_center / before - from_center / after;
+        self.limit(viewport, picture);
+    }
+
+    /// Keeps the view filled: no empty space beside a picture that is cut off.
+    fn limit(&mut self, viewport: Rect, picture: Vec2) {
+        let shown = viewport.size() / self.canvas(viewport, picture).size();
+        let most = (Vec2::splat(0.5) - shown / 2.0).max(Vec2::ZERO);
+        self.pan = self.pan.clamp(-most, most);
+    }
+
+    pub fn reset(&mut self) {
+        self.leaving = Some((self.factor, self.pan, Instant::now()));
+    }
+
+    /// `primary` drags pan, too, and `scrolls` zoom.
+    pub fn interact(
+        &mut self,
+        response: &Response,
+        viewport: Rect,
+        picture: Vec2,
+        primary: bool,
+        scrolls: bool,
+    ) {
+        if let Some((factor, pan, start)) = self.leaving {
+            let t = start.elapsed().as_secs_f32() / 0.22;
+            let left = 1.0 - ease(t);
+            self.factor = factor.powf(left);
+            self.pan = pan * left;
+            if t >= 1.0 {
+                *self = Self::default();
+            }
+            response.ctx.request_repaint();
+        }
+        if scrolls && let Some(pointer) = response.hover_pos() {
+            let by = response
+                .ctx
+                .input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y / 250.0).exp());
+            if by != 1.0 {
+                self.zoom_at(by, pointer, viewport, picture);
+            }
+        }
+        if response.dragged_by(PointerButton::Secondary)
+            || response.dragged_by(PointerButton::Middle)
+            || (primary && response.dragged_by(PointerButton::Primary))
+        {
+            self.leaving = None;
+            self.pan -= response.drag_delta() / self.canvas(viewport, picture).size();
+        }
+        if self.leaving.is_none() {
+            // Also after the window changes its size.
+            self.limit(viewport, picture);
+        }
+        if response.double_clicked() {
+            self.reset();
+        }
+    }
+}
+
+/// The area of a picture, with a line in its color along the top.
+pub fn viewport(ui: &mut Ui, slot: Option<usize>) -> (Rect, Response, Painter) {
+    let (outer, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let painter = ui.painter_at(outer);
+    painter.rect_filled(outer, 0.0, colors().backdrop);
+    if let Some(slot) = slot {
+        painter.hline(
+            outer.x_range(),
+            outer.min.y + 1.0,
+            Stroke::new(2.0_f32, COLORS[slot]),
+        );
+    }
+    (outer, response, painter)
+}
+
+pub fn corners(canvas: Rect, place: impl Fn(Pos2) -> Pos2) -> [(Pos2, Pos2); 4] {
+    [
+        WHOLE.left_top(),
+        WHOLE.right_top(),
+        WHOLE.right_bottom(),
+        WHOLE.left_bottom(),
+    ]
+    .map(|p| (canvas.min + place(p).to_vec2() * canvas.size(), p))
+}
+
+pub fn draw(
+    painter: &Painter,
+    texture: &TextureHandle,
+    corners: [(Pos2, Pos2); 4],
+    orientation: Orientation,
+    opacity: f32,
+) {
+    let mut mesh = Mesh::with_texture(texture.id());
+    // from_white_alpha would gamma-encode the color and brighten the blend.
+    let alpha = (opacity * 255.0).round() as u8;
+    let tint = Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha);
+    for (pos, p) in corners {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: orientation.source(p),
+            color: tint,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
+}
+
+/// Only the letter, in a corner of its picture.
+pub fn letter(painter: &Painter, area: Rect, corner: Align2, slot: usize) {
+    let rect = corner.align_size_within_rect(vec2(28.0, 28.0), area.shrink(INSET));
+    painter.rect_filled(rect.expand(2.0), 7.0, Color32::from_black_alpha(110));
+    badge(painter, rect, slot);
+}
+
+/// The microscope's letter and name in a corner of its picture.
+pub fn tag(painter: &Painter, area: Rect, corner: Align2, slot: usize, name: &str) {
+    let mut job = LayoutJob::simple_singleline(name.into(), strong(14.0), Color32::WHITE);
+    job.wrap = TextWrapping::truncate_at_width((area.width() - 90.0).max(40.0));
+    let galley = painter.layout_job(job);
+    let size = vec2(galley.size().x + 46.0, 34.0);
+    let rect = corner.align_size_within_rect(size, area.shrink(INSET));
+    painter.rect_filled(rect, 8.0, Color32::from_black_alpha(175));
+    let letter = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(22.0, 22.0));
+    badge(painter, letter, slot);
+    let y = rect.center().y - galley.size().y / 2.0;
+    painter.galley(pos2(letter.max.x + 8.0, y), galley, Color32::WHITE);
+}
+
+pub fn divider(painter: &Painter, visible: Rect, at: Pos2, reveal: Reveal, order: [usize; 2]) {
+    let along_x = reveal == Reveal::LeftRight;
+    let shadow = Stroke::new(5.0_f32, Color32::from_black_alpha(90));
+    let line = Stroke::new(2.0_f32, Color32::WHITE);
+    for stroke in [shadow, line] {
+        if along_x {
+            painter.vline(at.x, visible.y_range(), stroke);
+        } else {
+            painter.hline(visible.x_range(), at.y, stroke);
+        }
+    }
+    let (center, axis) = if along_x {
+        (pos2(at.x, visible.center().y), Vec2::X)
+    } else {
+        (pos2(visible.center().x, at.y), Vec2::Y)
+    };
+    painter.circle_filled(center, 20.0, Color32::from_black_alpha(70));
+    painter.circle_filled(center, 17.0, Color32::WHITE);
+    for (slot, side) in order.into_iter().zip([-1.0, 1.0]) {
+        let tip = center + axis * side * 12.0;
+        let base = center + axis * side * 5.0;
+        let half = axis.rot90() * 5.0;
+        painter.add(Shape::convex_polygon(
+            vec![tip, base + half, base - half],
+            COLORS[slot],
+            Stroke::NONE,
+        ));
+    }
+}
+
+/// A slider in the colors of the two microscopes.
+pub fn split_slider(ui: &mut Ui, value: &mut f32, width: f32, order: [usize; 2]) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
+    let track = rect.shrink2(vec2(9.0, 9.5));
+    if let Some(pointer) = response.interact_pointer_pos() {
+        *value = ((pointer.x - track.min.x) / track.width()).clamp(0.0, 1.0);
+        response.mark_changed();
+    }
+    let at = pos2(track.min.x + track.width() * *value, track.center().y);
+    let painter = ui.painter();
+    let parts = [
+        Rect::from_min_max(track.min, pos2(at.x, track.max.y)),
+        Rect::from_min_max(pos2(at.x, track.min.y), track.max),
+    ];
+    for (slot, part) in order.into_iter().zip(parts) {
+        painter.rect_filled(part, 2.5, COLORS[slot].gamma_multiply(0.7));
+    }
+    knob(ui, &response, at);
+    response.on_hover_cursor(CursorIcon::ResizeHorizontal)
+}
+
+/// A measured line with its length.
+pub fn ruler(painter: &Painter, [from, to]: [Pos2; 2], text: &str) {
+    let along = (to - from).normalized();
+    let tick = along.rot90() * 7.0;
+    for stroke in [
+        Stroke::new(4.0_f32, Color32::from_black_alpha(120)),
+        Stroke::new(1.5_f32, Color32::WHITE),
+    ] {
+        painter.line_segment([from, to], stroke);
+        for end in [from, to] {
+            painter.line_segment([end - tick, end + tick], stroke);
+        }
+    }
+    let up = if tick.y > 0.0 { -tick } else { tick };
+    let middle = from + (to - from) / 2.0 + up * 3.0;
+    pill(painter, middle, Align2::CENTER_CENTER, text);
+}
+
+/// A few words over a picture.
+pub fn pill(painter: &Painter, at: Pos2, anchor: Align2, text: &str) -> Rect {
+    let galley = painter.layout_no_wrap(text.into(), strong(14.0), Color32::WHITE);
+    let rect = anchor.anchor_size(at, galley.size() + vec2(16.0, 8.0));
+    painter.rect_filled(rect, 6.0, Color32::from_black_alpha(185));
+    painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    rect
+}
+
+/// An angle with a real minus sign.
+pub fn degrees(angle: f32) -> String {
+    format!("{angle:.1}°").replace('-', "−")
+}
+
+/// Shows how large things are. `mm` is what one point on screen shows.
+pub fn scale_bar(painter: &Painter, area: Rect, corner: Align2, mm: f32) {
+    let (length, text) = caption::scale_bar(mm, 110.0);
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
+    let width = length.max(galley.size().x);
+    let back = corner.align_size_within_rect(vec2(width + 20.0, 34.0), area.shrink(INSET));
+    painter.rect_filled(back, 6.0, Color32::from_black_alpha(175));
+    let y = back.max.y - 9.0;
+    let bar = [
+        pos2(back.center().x - length / 2.0, y),
+        pos2(back.center().x + length / 2.0, y),
+    ];
+    painter.line_segment(bar, Stroke::new(2.0_f32, Color32::WHITE));
+    for end in bar {
+        painter.vline(
+            end.x,
+            y - 3.0..=y + 3.0,
+            Stroke::new(2.0_f32, Color32::WHITE),
+        );
+    }
+    let at = pos2(back.center().x - galley.size().x / 2.0, back.min.y + 5.0);
+    painter.galley(at, galley, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_pointer() {
+        let viewport = Rect::from_min_size(pos2(50.0, 20.0), vec2(800.0, 500.0));
+        let picture = vec2(1280.0, 960.0);
+        let pointer = pos2(400.0, 300.0);
+        let mut zoom = Zoom::default();
+        let point = |zoom: Zoom| {
+            let canvas = zoom.canvas(viewport, picture);
+            (pointer - canvas.min) / canvas.size()
+        };
+        let before = point(zoom);
+        zoom.zoom_at(3.0, pointer, viewport, picture);
+        assert!((point(zoom) - before).length() < 1e-4);
+        // Zooming all the way out always recenters the picture.
+        zoom.zoom_at(0.01, pointer, viewport, picture);
+        assert_eq!(zoom.canvas(viewport, picture).center(), viewport.center());
+    }
+
+    #[test]
+    fn a_zoomed_picture_leaves_no_gap_beside_it() {
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 500.0));
+        let picture = vec2(800.0, 800.0);
+        let mut zoom = Zoom::default();
+        // Still narrower than the view: stays in the middle.
+        zoom.zoom_at(1.5, pos2(700.0, 200.0), viewport, picture);
+        assert_eq!(zoom.canvas(viewport, picture).center().x, 500.0);
+        // Wider than the view: covers it from edge to edge.
+        zoom.zoom_at(4.0, pos2(740.0, 499.0), viewport, picture);
+        let canvas = zoom.canvas(viewport, picture).expand(0.01);
+        assert!(canvas.contains_rect(viewport), "{canvas:?}");
+    }
+}

@@ -35,6 +35,8 @@ pub struct Feed {
     contrast: f32,
     pub modes: Vec<Format>,
     pub frozen: bool,
+    /// A picture from disk rather than a camera.
+    pub still: bool,
     pub fps: f32,
     pub error: Option<String>,
     last_frame: Option<Instant>,
@@ -97,6 +99,16 @@ impl Feed {
         }));
     }
 
+    /// Shows a picture from disk instead of a camera, which is released.
+    pub fn show_file(&mut self, device: Device, image: ColorImage) {
+        *self = Self {
+            device: Some(device),
+            image: Some(Arc::new(image)),
+            still: true,
+            ..Self::default()
+        };
+    }
+
     pub fn update(&mut self, ctx: &Context, contrast: f32) {
         let (frame, modes) = {
             let mut inbox = self.inbox.lock().unwrap();
@@ -110,7 +122,8 @@ impl Feed {
                 self.last_frame = Some(Instant::now());
                 self.error = None;
                 self.fps = frame.fps;
-                if !self.frozen {
+                // Frozen before anything arrived: keep the first picture.
+                if !self.frozen || self.image.is_none() {
                     self.image = Some(Arc::new(frame.image));
                     self.show(ctx, contrast);
                 }

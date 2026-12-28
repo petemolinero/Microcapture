@@ -14,15 +14,16 @@
 //! Failing that, similar shapes are lined up, such as two people's writing.
 //! With a color to go by, all of it compares where that color is instead.
 use std::{
+    cell::RefCell,
     f32::consts::PI,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
 };
 
-use eframe::egui::{ColorImage, Pos2, Vec2, emath::Rot2, pos2, vec2};
+use eframe::egui::{Color32, ColorImage, Pos2, Vec2, emath::Rot2, pos2, vec2};
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 
 use crate::picture::{Alignment, Orientation, fit};
@@ -792,10 +793,42 @@ fn polish(start: Pose, steps: [f32; 4], rounds: usize, rate: impl Fn(&Pose) -> f
 
 // --- The search ----------------------------------------------------------------
 
+/// Lets another thread watch a search, and stop it.
+#[derive(Default)]
+pub struct Progress {
+    cancelled: AtomicBool,
+    percent: AtomicUsize,
+}
+
+impl Progress {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// From 0 to 1.
+    pub fn done(&self) -> f32 {
+        self.percent.load(Ordering::Relaxed) as f32 / 100.0
+    }
+}
+
+thread_local! {
+    /// The search that this thread is working on.
+    static WATCHED: RefCell<Arc<Progress>> = RefCell::default();
+}
+
+fn advance(percent: usize) {
+    WATCHED.with_borrow(|p| p.percent.fetch_add(percent, Ordering::Relaxed));
+}
+
+/// Unwinds out of a cancelled search.
+struct Cancelled;
+
 /// Runs on most cores, leaving some for the live pictures. Keeps the order.
 fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
+    let progress = WATCHED.with_borrow(Arc::clone);
+    let cancelled = || progress.cancelled.load(Ordering::Relaxed);
     let threads = thread::available_parallelism().map_or(2, |n| n.get());
     thread::scope(|scope| {
         for _ in 0..threads.saturating_sub(3).max(1) {
@@ -803,12 +836,18 @@ fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = items.get(i) else { break };
+                    if cancelled() {
+                        break;
+                    }
                     let result = work(item);
                     results.lock().unwrap().push((i, result));
                 }
             });
         }
     });
+    if cancelled() {
+        std::panic::resume_unwind(Box::new(Cancelled));
+    }
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|(i, _)| *i);
     results.into_iter().map(|(_, result)| result).collect()
@@ -1154,19 +1193,28 @@ fn candidates(a: &Plane, b: &Plane, start: Alignment) -> Vec<Found> {
     let sides = [Side { a, b }, Side { a: b, b: a }];
     let starts = [start, start.swapped(b.size(), a.size())];
     let mut shapes = weighted[0].shapes();
+    advance(12);
     shapes.extend(weighted[1].shapes().into_iter().map(|f| Found {
         alignment: f.alignment.swapped(a.size(), b.size()),
         ..f
     }));
     shapes.sort_by(|x, y| y.rank().total_cmp(&x.rank()));
-    let mut rough = shortlist(sides.each_ref().map(Side::rough));
+    advance(12);
+    let mut rough = shortlist(sides.each_ref().map(|side| {
+        let rough = side.rough();
+        advance(12);
+        rough
+    }));
     let settled = [0, 1].map(|i| {
         let start = sides[i].pose(starts[i], FLOW);
         if (SMALLEST..=1.0).contains(&start.scale) {
             rough[i].push(start);
         }
         let finisher = Finisher::new(&sides[i], &weighted[i]);
-        let poses = finisher.settle(&sides[i].fine(&rough[i]), 45, 2);
+        let fine = sides[i].fine(&rough[i]);
+        advance(12);
+        let poses = finisher.settle(&fine, 45, 2);
+        advance(8);
         (finisher, poses)
     });
     // Both directions usually find the same place. Finish the better one.
@@ -1186,18 +1234,46 @@ fn candidates(a: &Plane, b: &Plane, start: Alignment) -> Vec<Found> {
 /// The best alignment, or nothing if the pictures have too little in common.
 /// A `start` that is roughly right helps in difficult cases. Takes a few
 /// seconds. With `color`, only parts of about that color count, given as
-/// `color_at` returns it.
+/// `color_at` returns it. Also returns nothing if it is cancelled.
 pub fn align(
     a: (&ColorImage, Orientation),
     b: (&ColorImage, Orientation),
     start: Alignment,
     color: Option<[u8; 3]>,
+    progress: &Arc<Progress>,
 ) -> Option<Found> {
-    choose(candidates(
-        &Plane::new(a.0, a.1, color),
-        &Plane::new(b.0, b.1, color),
-        start,
-    ))
+    WATCHED.set(progress.clone());
+    let search = || {
+        let [a, b] = [a, b].map(|(image, turn)| {
+            let plane = Plane::new(image, turn, color);
+            advance(5);
+            plane
+        });
+        choose(candidates(&a, &b, start))
+    };
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(search));
+    WATCHED.set(Arc::default());
+    match found {
+        Ok(found) => found,
+        Err(cause) if cause.is::<Cancelled>() => None,
+        Err(cause) => std::panic::resume_unwind(cause),
+    }
+}
+
+/// Which parts of a camera image have about that color, as a mask in `tint`.
+pub fn matches(image: &ColorImage, wanted: [u8; 3], tint: Color32) -> ColorImage {
+    let [w, h] = image.size;
+    let step = (w.max(h) / 400).max(1);
+    let white = white(image);
+    let size = [w / step, h / step];
+    let mut mask = ColorImage::new(size, Color32::TRANSPARENT);
+    for (i, pixel) in mask.pixels.iter_mut().enumerate() {
+        let p = image.pixels[(i / size[0]) * step * w + (i % size[0]) * step];
+        let c = [p.r(), p.g(), p.b()].map(f32::from);
+        let like = likeness([0, 1, 2].map(|i| c[i] * WHITE / white[i]), wanted);
+        *pixel = tint.gamma_multiply(like / 255.0);
+    }
+    mask
 }
 
 fn choose(found: Vec<Found>) -> Option<Found> {
@@ -1303,8 +1379,14 @@ mod tests {
                     0.8 * look(truth.place(p, b, a)) + 1.3 * p.x
                 }
             });
-            let found = align((&first, up), (&second, up), Alignment::default(), None)
-                .expect("no alignment");
+            let found = align(
+                (&first, up),
+                (&second, up),
+                Alignment::default(),
+                None,
+                &Arc::default(),
+            )
+            .expect("no alignment");
             if seed == RINGS && found.quality != Quality::Detail {
                 continue;
             }
@@ -1394,8 +1476,14 @@ mod tests {
         let first = note(1, |p| p);
         let second = note(2, |p| truth.place(p, size, size));
         let color = by_color.then_some(INK.map(|v| v + 8));
-        let found =
-            align((&first, up), (&second, up), Alignment::default(), color).expect("no alignment");
+        let found = align(
+            (&first, up),
+            (&second, up),
+            Alignment::default(),
+            color,
+            &Arc::default(),
+        )
+        .expect("no alignment");
         // Two people's writing is alike, but not the same.
         assert_ne!(found.quality, Quality::Detail, "{found:?}");
         // The writing itself, not the slide along the ruled lines, must fit.
@@ -1418,6 +1506,19 @@ mod tests {
     }
 
     #[test]
+    fn stops_when_cancelled() {
+        let progress = Arc::new(Progress::default());
+        progress.cancel();
+        let (a, up) = (note(1, |p| p), Orientation::default());
+        let start = std::time::Instant::now();
+        let found = align((&a, up), (&a, up), Alignment::default(), None, &progress);
+        assert!(found.is_none());
+        assert!(start.elapsed().as_secs() < 2);
+        // The next search on the same thread is not affected.
+        assert_eq!(parallel(&[1, 2, 3], |n| n * 2), [2, 4, 6]);
+    }
+
+    #[test]
     fn admits_when_nothing_lines_up() {
         let up = Orientation::default();
         let scene = |seed| {
@@ -1431,7 +1532,13 @@ mod tests {
             (scene(7), blank()),
             (blank(), blank()),
         ] {
-            let found = align((&a, up), (&b, up), Alignment::default(), None);
+            let found = align(
+                (&a, up),
+                (&b, up),
+                Alignment::default(),
+                None,
+                &Arc::default(),
+            );
             assert!(found.is_none(), "{found:?}");
         }
     }
