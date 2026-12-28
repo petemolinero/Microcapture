@@ -12,7 +12,7 @@ use crate::{
     caption,
     picture::{self, Orientation},
     settings::Reveal,
-    theme::{COLORS, badge, colors, ease, knob, strong},
+    theme::{COLORS, Icon, badge, colors, ease, knob, strong},
 };
 
 pub const WHOLE: Rect = Rect {
@@ -29,8 +29,8 @@ pub struct Zoom {
     pub factor: f32,
     /// Which point of the picture is centered, relative to its middle.
     pan: Vec2,
-    /// On the way back to the whole picture.
-    leaving: Option<(f32, Vec2, Instant)>,
+    /// On the way to another view: from and to.
+    moving: Option<([(f32, Vec2); 2], Instant)>,
 }
 
 impl Default for Zoom {
@@ -38,7 +38,7 @@ impl Default for Zoom {
         Self {
             factor: 1.0,
             pan: Vec2::ZERO,
-            leaving: None,
+            moving: None,
         }
     }
 }
@@ -50,7 +50,7 @@ impl Zoom {
     }
 
     fn zoom_at(&mut self, by: f32, pointer: Pos2, viewport: Rect, picture: Vec2) {
-        self.leaving = None;
+        self.moving = None;
         let before = self.canvas(viewport, picture).size();
         self.factor = (self.factor * by).clamp(1.0, 20.0);
         let after = self.canvas(viewport, picture).size();
@@ -67,7 +67,28 @@ impl Zoom {
     }
 
     pub fn reset(&mut self) {
-        self.leaving = Some((self.factor, self.pan, Instant::now()));
+        self.go_to(Self::default());
+    }
+
+    pub fn go_to(&mut self, view: Self) {
+        let to = view.moving.map_or((view.factor, view.pan), |m| m.0[1]);
+        self.moving = Some(([(self.factor, self.pan), to], Instant::now()));
+    }
+
+    /// Shows a part of the picture as large as it fits, if that is any larger.
+    pub fn onto(part: Rect, viewport: Rect, picture: Vec2) -> Self {
+        let whole = Self::default().canvas(viewport, picture).size();
+        let fits = (viewport.size() / (part.size() * whole)).min_elem() * 0.96;
+        if fits < 1.15 {
+            return Self::default();
+        }
+        let mut zoom = Self {
+            factor: fits.min(4.0),
+            pan: part.center() - pos2(0.5, 0.5),
+            moving: None,
+        };
+        zoom.limit(viewport, picture);
+        zoom
     }
 
     /// `primary` drags pan, too, and `scrolls` zoom.
@@ -79,13 +100,14 @@ impl Zoom {
         primary: bool,
         scrolls: bool,
     ) {
-        if let Some((factor, pan, start)) = self.leaving {
-            let t = start.elapsed().as_secs_f32() / 0.22;
-            let left = 1.0 - ease(t);
-            self.factor = factor.powf(left);
-            self.pan = pan * left;
+        if let Some(([from, to], start)) = self.moving {
+            let t = start.elapsed().as_secs_f32() / 0.28;
+            let part = ease(t);
+            self.factor = from.0 * (to.0 / from.0).powf(part);
+            self.pan = from.1 + (to.1 - from.1) * part;
             if t >= 1.0 {
-                *self = Self::default();
+                (self.factor, self.pan) = to;
+                self.moving = None;
             }
             response.ctx.request_repaint();
         }
@@ -101,10 +123,10 @@ impl Zoom {
             || response.dragged_by(PointerButton::Middle)
             || (primary && response.dragged_by(PointerButton::Primary))
         {
-            self.leaving = None;
+            self.moving = None;
             self.pan -= response.drag_delta() / self.canvas(viewport, picture).size();
         }
-        if self.leaving.is_none() {
+        if self.moving.is_none() {
             // Also after the window changes its size.
             self.limit(viewport, picture);
         }
@@ -160,8 +182,58 @@ pub fn draw(
     painter.add(mesh);
 }
 
+/// The place nearest to a corner that is clear of everything `taken`.
+pub fn free_spot(size: Vec2, area: Rect, corner: Align2, taken: &[Rect]) -> Option<Rect> {
+    const CLEAR: f32 = 8.0;
+    let start = corner.align_size_within_rect(size, area);
+    let inward = -corner.to_sign();
+    let free = |rect: Rect| {
+        area.expand(0.5).contains_rect(rect)
+            && !taken.iter().any(|t| t.expand(CLEAR - 0.1).intersects(rect))
+    };
+    let mut best: Option<(u32, Rect)> = None;
+    for y in (0..=200).step_by(2) {
+        for x in (0..=400).step_by(2) {
+            if best.is_some_and(|(far, _)| far <= x + y) {
+                break;
+            }
+            let rect = start.translate(vec2(x as f32, y as f32) * inward);
+            if free(rect) {
+                best = Some((x + y, rect));
+            }
+        }
+    }
+    best.map(|(_, rect)| rect)
+}
+
+/// The part of a line that lies in an area.
+pub fn clip_line([from, to]: [Pos2; 2], area: Rect) -> Option<[Pos2; 2]> {
+    let along = to - from;
+    let (mut start, mut end) = (0.0f32, 1.0f32);
+    for (by, low, high) in [
+        (along.x, area.min.x - from.x, area.max.x - from.x),
+        (along.y, area.min.y - from.y, area.max.y - from.y),
+    ] {
+        if by.abs() < 1e-6 {
+            if low > 0.0 || high < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = (low / by, high / by);
+        start = start.max(a.min(b));
+        end = end.min(a.max(b));
+    }
+    (start <= end).then(|| [start, end].map(|t| from + along * t))
+}
+
 /// A place in a corner that `fits`, or the nearest one along the edges.
-pub fn corner_spot(size: Vec2, inner: Rect, corner: Align2, fits: impl Fn(Rect) -> bool) -> Rect {
+pub fn corner_spot(
+    size: Vec2,
+    inner: Rect,
+    corner: Align2,
+    fits: impl Fn(Rect) -> bool,
+) -> Option<Rect> {
     let start = corner.align_size_within_rect(size, inner);
     let inward = -corner.to_sign();
     let steps = |length: f32, by: usize| (0..length.max(1.0) as usize).step_by(by);
@@ -169,7 +241,6 @@ pub fn corner_spot(size: Vec2, inner: Rect, corner: Align2, fits: impl Fn(Rect) 
         .flat_map(|y| steps(inner.width() - size.x, 3).map(move |x| vec2(x as f32, y as f32)))
         .map(|by| start.translate(by * inward))
         .find(|rect| fits(*rect))
-        .unwrap_or(start)
 }
 
 /// Whether something is true anywhere along the outline of a small area.
@@ -181,25 +252,25 @@ pub fn touches(rect: Rect, what: impl Fn(Pos2) -> bool) -> bool {
 }
 
 /// Only the letter, in a corner of its picture. Moves along the edge if the
-/// picture is `missing` there. Returns where it is.
+/// picture is `missing` there. Returns where it is, if there is a place.
 pub fn letter(
     painter: &Painter,
     area: Rect,
     corner: Align2,
     slot: usize,
     missing: impl Fn(Pos2) -> bool,
-) -> Rect {
+) -> Option<Rect> {
     let clip = painter.clip_rect();
     let rect = corner_spot(vec2(28.0, 28.0), area.shrink(INSET), corner, |rect| {
         clip.contains_rect(rect) && !touches(rect.expand(4.0), &missing)
-    });
+    })?;
     painter.rect_filled(rect.expand(2.0), 7.0, Color32::from_black_alpha(110));
     badge(painter, rect, slot);
-    rect
+    Some(rect)
 }
 
 /// The microscope's letter and name in a corner of its picture.
-pub fn tag(painter: &Painter, area: Rect, corner: Align2, slot: usize, name: &str) {
+pub fn tag(painter: &Painter, area: Rect, corner: Align2, slot: usize, name: &str) -> Rect {
     let mut job = LayoutJob::simple_singleline(name.into(), strong(14.0), Color32::WHITE);
     job.wrap = TextWrapping::truncate_at_width((area.width() - 90.0).max(40.0));
     let galley = painter.layout_job(job);
@@ -210,6 +281,7 @@ pub fn tag(painter: &Painter, area: Rect, corner: Align2, slot: usize, name: &st
     badge(painter, letter, slot);
     let y = rect.center().y - galley.size().y / 2.0;
     painter.galley(pos2(letter.max.x + 8.0, y), galley, Color32::WHITE);
+    rect
 }
 
 pub fn divider(painter: &Painter, visible: Rect, at: Pos2, reveal: Reveal, order: [usize; 2]) {
@@ -242,15 +314,25 @@ pub fn divider(painter: &Painter, visible: Rect, at: Pos2, reveal: Reveal, order
     }
 }
 
-/// A slider in the colors of the two microscopes.
-pub fn split_slider(ui: &mut Ui, value: &mut f32, width: f32, order: [usize; 2]) -> Response {
+/// A slider in the colors of the two microscopes. It shows another value than
+/// its own while the divider is on a tour.
+pub fn split_slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    shown: Option<f32>,
+    width: f32,
+    order: [usize; 2],
+) -> Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
     let track = rect.shrink2(vec2(9.0, 9.5));
     if let Some(pointer) = response.interact_pointer_pos() {
         *value = ((pointer.x - track.min.x) / track.width()).clamp(0.0, 1.0);
         response.mark_changed();
     }
-    let at = pos2(track.min.x + track.width() * *value, track.center().y);
+    let at = pos2(
+        track.min.x + track.width() * shown.unwrap_or(*value),
+        track.center().y,
+    );
     let painter = ui.painter();
     let parts = [
         Rect::from_min_max(track.min, pos2(at.x, track.max.y)),
@@ -263,8 +345,8 @@ pub fn split_slider(ui: &mut Ui, value: &mut f32, width: f32, order: [usize; 2])
     response.on_hover_cursor(CursorIcon::ResizeHorizontal)
 }
 
-/// A measured line with its length.
-pub fn ruler(painter: &Painter, [from, to]: [Pos2; 2], text: &str, slot: usize) {
+/// A measured line.
+pub fn ruler(painter: &Painter, [from, to]: [Pos2; 2], slot: usize) {
     let along = (to - from).normalized();
     let tick = along.rot90() * 7.0;
     for stroke in [
@@ -276,13 +358,47 @@ pub fn ruler(painter: &Painter, [from, to]: [Pos2; 2], text: &str, slot: usize) 
             painter.line_segment([end - tick, end + tick], stroke);
         }
     }
+}
+
+/// The length of one of the `lines`, clear of the others and of the labels in
+/// `taken`. The chosen line can be removed by the cross in its label. Returns
+/// where the label and the cross are, or nothing if the line is out of sight.
+pub fn length(
+    painter: &Painter,
+    ends: [Pos2; 2],
+    text: &str,
+    chosen: bool,
+    lines: &[[Pos2; 2]],
+    taken: &[Rect],
+) -> Option<[Rect; 2]> {
+    let area = painter.clip_rect().shrink(4.0);
+    // Next to the part that shows.
+    let ends = clip_line(ends, area)?;
     let galley = painter.layout_no_wrap(text.into(), strong(14.0), Color32::WHITE);
-    let place = caption::beside([from, to], galley.size() + PILL, 10.0);
-    pill(painter, place.center(), Align2::CENTER_CENTER, text);
+    let cross = if chosen { 18.0 } else { 0.0 };
+    let size = galley.size() + PILL + vec2(cross, 0.0);
+    let place = caption::beside(ends, size, 10.0, area, lines, taken);
+    painter.rect_filled(place, 6.0, Color32::from_black_alpha(185));
+    let at = place.min + PILL / 2.0;
+    painter.galley(at, galley, Color32::WHITE);
+    let cross = Rect::from_min_max(pos2(place.max.x - cross - 6.0, place.min.y), place.max);
+    if chosen {
+        let hovered = painter.ctx().pointer_hover_pos();
+        if hovered.is_some_and(|p| cross.contains(p)) {
+            painter.rect_filled(cross, 6.0, Color32::from_white_alpha(28));
+        }
+        Icon::Close.paint(painter, cross.center(), 9.0, Color32::WHITE);
+    }
+    Some([place, cross])
 }
 
 /// The padding of a pill, on both sides together.
 const PILL: Vec2 = vec2(16.0, 8.0);
+
+pub fn pill_size(painter: &Painter, text: &str) -> Vec2 {
+    let galley = painter.layout_no_wrap(text.into(), strong(14.0), Color32::WHITE);
+    galley.size() + PILL
+}
 
 /// A few words over a picture.
 pub fn pill(painter: &Painter, at: Pos2, anchor: Align2, text: &str) -> Rect {
@@ -300,11 +416,19 @@ pub fn degrees(angle: f32) -> String {
 
 /// Shows how large things are. `mm` is what one point on screen shows, and
 /// `grown` goes from 0 to 1 when the bar is new.
-pub fn scale_bar(painter: &Painter, area: Rect, corner: Align2, mm: f32, grown: f32) {
+pub fn scale_bar(
+    painter: &Painter,
+    area: Rect,
+    corner: Align2,
+    mm: f32,
+    grown: f32,
+    taken: &[Rect],
+) -> Option<Rect> {
     let (length, text) = caption::scale_bar(mm, 110.0);
     let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
     let width = length.max(galley.size().x);
-    let back = corner.align_size_within_rect(vec2(width + 20.0, 37.0), area.shrink(INSET));
+    let size = vec2(width + 20.0, 37.0);
+    let back = free_spot(size, area.shrink(INSET), corner, taken)?;
     painter.rect_filled(back, 6.0, Color32::from_black_alpha(175));
     let y = back.max.y - 11.0;
     let bar = [-0.5, 0.5].map(|end| pos2(back.center().x + end * length * grown, y));
@@ -318,6 +442,7 @@ pub fn scale_bar(painter: &Painter, area: Rect, corner: Align2, mm: f32, grown: 
     }
     let at = pos2(back.center().x - galley.size().x / 2.0, back.min.y + 5.0);
     painter.galley(at, galley, Color32::WHITE);
+    Some(back)
 }
 
 #[cfg(test)]
@@ -340,6 +465,26 @@ mod tests {
         // Zooming all the way out always recenters the picture.
         zoom.zoom_at(0.01, pointer, viewport, picture);
         assert_eq!(zoom.canvas(viewport, picture).center(), viewport.center());
+    }
+
+    #[test]
+    fn floating_things_keep_apart() {
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let corner = Align2::RIGHT_BOTTOM;
+        let first = free_spot(vec2(100.0, 30.0), area, corner, &[]).unwrap();
+        assert_eq!(first.max, area.max);
+        let second = free_spot(vec2(100.0, 30.0), area, corner, &[first]).unwrap();
+        // Moving up is shorter than moving aside.
+        assert!((first.min.y - second.max.y - 8.0).abs() <= 2.0 && second.max.x == 400.0);
+        assert_eq!(free_spot(vec2(100.0, 30.0), area, corner, &[area]), None);
+    }
+
+    #[test]
+    fn lines_are_cut_at_the_edge() {
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+        let cut = clip_line([pos2(-50.0, 50.0), pos2(150.0, 50.0)], area);
+        assert_eq!(cut, Some([pos2(0.0, 50.0), pos2(100.0, 50.0)]));
+        assert_eq!(clip_line([pos2(-9.0, 0.0), pos2(-9.0, 90.0)], area), None);
     }
 
     #[test]

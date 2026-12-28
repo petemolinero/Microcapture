@@ -1,8 +1,8 @@
 //! One picture over the other: revealing, lining up and picking colors.
 use eframe::egui::{
     self, Align, Align2, Color32, Context, CursorIcon, DragValue, Key, Layout, Mesh, Modifiers,
-    Painter, PointerButton, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
-    Vec2, pos2, vec2,
+    Painter, PointerButton, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, Ui, Vec2, pos2, vec2,
 };
 
 use crate::{
@@ -40,6 +40,8 @@ struct Place {
     a: Vec2,
     b: Vec2,
     alignment: Alignment,
+    /// The divider, for the handles to keep off.
+    divider: Option<(Reveal, Pos2)>,
 }
 
 impl Place {
@@ -57,16 +59,46 @@ impl Place {
     }
 
     /// The handles for resizing at the corners of B, and the one for turning.
-    fn grips(self) -> ([Pos2; 4], Pos2) {
-        let center = self.b_on_screen(pos2(0.5, 0.5));
-        // They stay in reach when B is larger than the view.
-        let mut reach = self.viewport.shrink(20.0);
-        // Not under the panel.
-        reach.max.y -= 56.0;
-        let inward = |p: Pos2, by: f32| reach.clamp(p + (center - p).normalized() * by);
+    /// Where a corner is out of sight, a smaller one marks the edge that leads
+    /// to it.
+    fn grips(self) -> (Vec<(Pos2, bool)>, Pos2) {
+        let view = self.viewport.shrink(9.0);
         let outline = self.b_outline();
-        let top = outline[0] + (outline[1] - outline[0]) / 2.0;
-        (outline.map(|p| inward(p, 20.0)), inward(top, 30.0))
+        let corner = |i: usize| {
+            let p = outline[i];
+            if self.viewport.expand(1.0).contains(p) {
+                return Some((view.clamp(p), true));
+            }
+            let edges = [outline[(i + 1) % 4], outline[(i + 3) % 4]];
+            edges
+                .into_iter()
+                .filter_map(|other| Some((view::clip_line([p, other], view)?[0], false)))
+                .min_by(|x, y| (x.0 - p).length().total_cmp(&(y.0 - p).length()))
+        };
+        let corners = (0..4).filter_map(corner).collect();
+
+        // Inside of the middle of what shows of the upper edge.
+        let center = self.b_on_screen(pos2(0.5, 0.5));
+        let edge = view::clip_line([outline[0], outline[1]], view);
+        let [from, to] = edge.unwrap_or([view.clamp(outline[0]), view.clamp(outline[1])]);
+        let along = (outline[1] - outline[0]).normalized();
+        let mut inward = along.rot90();
+        if inward.dot(center - outline[0]) < 0.0 {
+            inward = -inward;
+        }
+        let mut turn = view
+            .shrink(12.0)
+            .clamp(from + (to - from) / 2.0 + inward * 28.0);
+        match self.divider {
+            Some((Reveal::LeftRight, at)) if (turn.x - at.x).abs() < 32.0 => {
+                turn += along * (at.x + 48.0 - turn.x) * along.x.signum();
+            }
+            Some((Reveal::TopBottom, at)) if (turn.y - at.y).abs() < 32.0 => {
+                turn.y = at.y + 40.0;
+            }
+            _ => {}
+        }
+        (corners, turn)
     }
 
     fn grip_at(self, pointer: Pos2) -> Grip {
@@ -74,7 +106,7 @@ impl Place {
         let near = |p: Pos2| (p - pointer).length() < 16.0;
         if near(turn) {
             Grip::Turn
-        } else if corners.into_iter().any(near) {
+        } else if corners.into_iter().any(|(p, _)| near(p)) {
             Grip::Resize
         } else {
             Grip::Move
@@ -119,7 +151,16 @@ impl App {
             self.settings.alignment.offset[0] += x * step;
             self.settings.alignment.offset[1] += y * step;
         } else if x + y != 0.0 {
-            self.settings.split = (self.settings.split + (x + y) * 0.01).clamp(0.0, 1.0);
+            let split = self.position();
+            *split = (*split + (x + y) * 0.01).clamp(0.0, 1.0);
+        }
+    }
+
+    /// Where the slider is. A blend has a position of its own.
+    fn position(&mut self) -> &mut f32 {
+        match self.settings.reveal {
+            Reveal::Blend => &mut self.settings.blend,
+            _ => &mut self.settings.split,
         }
     }
 
@@ -163,10 +204,7 @@ impl App {
             ]);
             let onion = 40.0 + GROUP + wide(&[(Icon::Layers, "Onion skin")]) + 84.0 + 70.0;
             let auto = wide(&[(Icon::Align, "Auto-align")]);
-            let tools = wide(&[
-                (Icon::Hand, "Adjust by hand"),
-                (Icon::Eyedropper, "Pick color"),
-            ]);
+            let tools = wide(&[(Icon::Hand, "Adjust"), (Icon::Eyedropper, "Pick color")]);
             let full = modes + onion + auto + tools;
             let brief = modes + onion + auto + 80.0;
             ui.allocate_ui_with_layout(row, left, |ui| {
@@ -207,8 +245,9 @@ impl App {
             let blends = self.settings.reveal == Reveal::Blend;
             let taken = if blends { 38.0 + 52.0 } else { 30.0 };
             let width = ui.available_width() - taken;
-            let split = &mut self.settings.split;
-            let slider = view::split_slider(ui, split, width, [first, last]);
+            let shown = self.swept;
+            let split = self.position();
+            let slider = view::split_slider(ui, split, shown, width, [first, last]);
             hint_at_pointer(
                 slider,
                 if blends {
@@ -220,7 +259,7 @@ impl App {
             );
             mark(ui, last);
             if blends {
-                let text = format!("{:.0}% B", self.settings.split * 100.0);
+                let text = format!("{:.0}% B", self.settings.blend * 100.0);
                 let right = Layout::right_to_left(Align::Center);
                 ui.with_layout(right, |ui| ui.label(text));
             }
@@ -263,10 +302,10 @@ impl App {
             ],
             compact,
         );
-        let centered = self.settings.split == 0.5 || self.settings.reveal == Reveal::Blink;
+        let centered = *self.position() == 0.5 || self.settings.reveal == Reveal::Blink;
         let center = Tool::icon(Icon::Center).hint("Back to the middle", "");
         if ui.add_enabled(!centered, center).clicked() {
-            self.settings.split = 0.5;
+            *self.position() = 0.5;
         }
         ui.add_space(GROUP - GAP);
         let splits = self.splits();
@@ -335,12 +374,12 @@ impl App {
         }
         let tool = match compact {
             true => Tool::icon(Icon::Hand),
-            false => Tool::new(Icon::Hand, "Adjust by hand"),
+            false => Tool::new(Icon::Hand, "Adjust"),
         };
         let adjusting = self.mode == Mode::Adjust;
         let tool = tool
             .selected(adjusting)
-            .hint("Move, resize and turn B yourself", "D");
+            .hint("Move, resize and turn B by hand", "D");
         if ui.add(tool).clicked() {
             self.toggle_mode(Mode::Adjust);
         }
@@ -436,9 +475,9 @@ impl App {
             });
         });
         let (viewport, response, painter) = view::viewport(ui);
-        let both = self.feeds.iter().all(|f| f.texture.is_some());
         let picking = self.mode == Mode::PickColor;
         let reveal = self.reveal();
+        let both = self.feeds.iter().all(|f| f.texture.is_some());
         let (a, b) = self.sizes();
         let slides = matches!(reveal, Reveal::LeftRight | Reveal::TopBottom);
         let pans = self.mode == Mode::Look && !slides;
@@ -456,6 +495,10 @@ impl App {
             a,
             b,
             alignment: self.shown_alignment(),
+            divider: slides.then(|| {
+                let split = self.settings.split;
+                (reveal, visible.lerp_inside(vec2(split, split)))
+            }),
         };
         if adjusts {
             self.adjust(&response, place);
@@ -464,11 +507,16 @@ impl App {
         if self.mode == Mode::Look && slides {
             self.slide(&response, visible, reveal);
         }
-        let split = self.settings.split;
-        let split = match self.sweeping(ui.ctx(), slides) {
-            Some(sweep) => (split + sweep).clamp(0.02, 0.98),
-            None => split,
+        let mut split = match reveal {
+            Reveal::Blend => self.settings.blend,
+            _ => self.settings.split,
         };
+        // The slider follows the divider on its tour.
+        self.swept = self.sweeping(ui.ctx(), slides);
+        if let Some(swept) = &mut self.swept {
+            *swept = (split + *swept).clamp(0.02, 0.98);
+            split = *swept;
+        }
         let line = visible.lerp_inside(vec2(split, split));
         let on_canvas = (line - canvas.min) / canvas.size();
         self.mix = match reveal {
@@ -504,7 +552,7 @@ impl App {
             _ => 0.0,
         };
         if around > 0.0
-            && let Some(texture) = &self.feeds[1].texture
+            && let Some((texture, _)) = self.picture(1)
         {
             let corners = view::corners(canvas, |p| place.alignment.place(p, b, a));
             view::draw(&painter, texture, corners, self.orientation(1), around);
@@ -537,7 +585,38 @@ impl App {
         } else {
             visible
         };
-        let letters = self.labels(&painter, inside, reveal, only, areas, place);
+        // Whatever floats over the pictures keeps clear of what came before it.
+        let mut taken: Vec<Rect> = self.panel.into_iter().collect();
+        if only.is_none() && slides {
+            taken.push(Rect::from_center_size(
+                match reveal {
+                    Reveal::LeftRight => pos2(line.x, visible.center().y),
+                    _ => pos2(visible.center().x, line.y),
+                },
+                Vec2::splat(40.0),
+            ));
+        }
+        taken.extend(self.labels(&painter, inside, reveal, only, areas, place));
+        if picking {
+            let at = viewport.center_top() + vec2(0.0, INSET);
+            let text = "Click the color to align by   ·   Esc to cancel";
+            taken.push(view::pill(&painter, at, Align2::CENTER_TOP, text));
+        }
+        if self.compare_zoom.factor > 1.01 {
+            // After the first letter, or across from a name that comes and goes.
+            let text = format!("{:.1}×", self.compare_zoom.factor);
+            let corner = match only {
+                None => Align2::LEFT_TOP,
+                Some(_) => Align2::RIGHT_TOP,
+            };
+            let size = view::pill_size(&painter, &text);
+            // In line with the letters, which are a little higher.
+            let area = inside.shrink(INSET).translate(vec2(0.0, 0.5));
+            if let Some(rect) = view::free_spot(size, area, corner, &taken) {
+                let at = rect.center();
+                taken.push(view::pill(&painter, at, Align2::CENTER_CENTER, &text));
+            }
+        }
 
         if self.search.is_some() {
             self.show_sweep(ui.ctx(), &painter, visible);
@@ -553,7 +632,7 @@ impl App {
         };
         let mm = mm.map(|mm| mm * a.x / canvas.width());
         if !adjusts {
-            self.scale_bar(&painter, visible, Align2::RIGHT_BOTTOM, mm);
+            taken.extend(self.scale_bar(&painter, visible, mm, &taken));
         }
         let mut sheets = [0, 1].map(|slot| (slot, areas[self.order()[slot]]));
         if blends && split > 0.5 {
@@ -589,24 +668,13 @@ impl App {
             ui.ctx().request_repaint();
         }
         if self.is_aligned() && self.mode == Mode::Look && self.search.is_none() {
-            let divided = (only.is_none() && slides).then_some((reveal, line));
-            self.alignment_chip(ui, visible, &letters, divided);
-        }
-        let mut at = viewport.center_top() + vec2(0.0, INSET);
-        if picking {
-            let text = "Click the color to align by   ·   Esc to cancel";
-            at.y = view::pill(&painter, at, Align2::CENTER_TOP, text).max.y + GAP;
-        }
-        if self.compare_zoom.factor > 1.01 {
-            let text = format!("{:.1}×", self.compare_zoom.factor);
-            let split = only.is_none() && reveal == Reveal::LeftRight;
-            if split && (line.x - at.x).abs() < 36.0 {
-                // Next to the divider instead of on it.
-                at.x = line.x + INSET;
-                view::pill(&painter, at, Align2::LEFT_TOP, &text);
-            } else {
-                view::pill(&painter, at, Align2::CENTER_TOP, &text);
+            if only.is_none() && slides {
+                taken.push(match reveal {
+                    Reveal::LeftRight => Rect::from_x_y_ranges(line.x..=line.x, visible.y_range()),
+                    _ => Rect::from_x_y_ranges(visible.x_range(), line.y..=line.y),
+                });
             }
+            self.alignment_chip(ui, visible, &taken);
         }
         let grip = self.grip.or(response.hover_pos().map(|p| place.grip_at(p)));
         response.on_hover_cursor(match (self.mode, reveal) {
@@ -705,6 +773,14 @@ impl App {
         }
     }
 
+    /// What to show of a microscope: its picture, or faintly the last one if
+    /// it is lost, so it is clear what is missing.
+    pub fn picture(&self, slot: usize) -> Option<(&TextureHandle, f32)> {
+        let feed = &self.feeds[slot];
+        let lost = feed.lost.as_ref().map(|t| (t, 0.25));
+        feed.texture.as_ref().map(|t| (t, 1.0)).or(lost)
+    }
+
     fn draw_pictures(
         &self,
         painter: &Painter,
@@ -715,18 +791,17 @@ impl App {
         blends: bool,
     ) {
         let [a_area, b_area] = areas;
-        let [a, b] = self.feeds.each_ref().map(|f| f.texture.as_ref());
-        if let Some(texture) = a {
+        if let Some((texture, seen)) = self.picture(0) {
             let corners = view::corners(place.canvas, |p| p);
             let area = if onion > 0.0 { visible } else { a_area };
             let painter = painter.with_clip_rect(area);
-            view::draw(&painter, texture, corners, self.orientation(0), 1.0);
+            view::draw(&painter, texture, corners, self.orientation(0), seen);
         }
-        if let Some(texture) = b {
+        if let Some((texture, seen)) = self.picture(1) {
             let corners =
                 view::corners(place.canvas, |p| place.alignment.place(p, place.b, place.a));
             let opacity = if blends {
-                self.settings.split
+                self.settings.blend
             } else {
                 1.0 - onion
             };
@@ -736,6 +811,7 @@ impl App {
             }
             for (area, opacity) in layers {
                 let painter = painter.with_clip_rect(area);
+                let opacity = opacity * seen;
                 view::draw(&painter, texture, corners, self.orientation(1), opacity);
             }
         }
@@ -757,14 +833,13 @@ impl App {
             if let Some(frozen) = self.frozen_note(slot) {
                 name += &format!("   ·   {frozen}");
             }
-            view::tag(painter, visible, Align2::LEFT_TOP, slot, &name);
-            return Vec::new();
+            return vec![view::tag(painter, visible, Align2::LEFT_TOP, slot, &name)];
         }
         let (corners, turn) = place.grips();
-        let grips = (self.mode == Mode::Adjust).then_some([&corners[..], &[turn]].concat());
+        let adjusts = self.mode == Mode::Adjust;
         let on_grip = |p: Pos2| {
-            let near = |grip: &Pos2| (*grip - p).abs().max_elem() < 18.0;
-            grips.iter().flatten().any(near)
+            let near = |grip: Pos2| (grip - p).abs().max_elem() < 19.0;
+            adjusts && (near(turn) || corners.iter().any(|(grip, _)| near(*grip)))
         };
         let end = match reveal {
             Reveal::TopBottom => Align2::LEFT_BOTTOM,
@@ -773,13 +848,17 @@ impl App {
         let [first, last] = self.order();
         // Where only one picture shows, the letter is on that picture.
         let alone = reveal != Reveal::Blend && self.onion() == 0.0;
-        let letter = |area: Rect, corner, slot| {
+        let mut placed = Vec::new();
+        let mut letter = |area: Rect, corner, slot| {
             let missing = |p: Pos2| {
                 let on_b = place.alignment.unplace(place.on_a(p), place.b, place.a);
                 on_grip(p) || (alone && slot == 1 && !WHOLE.contains(on_b))
             };
             let painter = painter.with_clip_rect(area);
-            let rect = view::letter(&painter, visible, corner, slot, missing);
+            let Some(rect) = view::letter(&painter, visible, corner, slot, missing) else {
+                return;
+            };
+            placed.push(rect.expand(2.0));
             // Next to it, on the side away from the edge.
             if let Some(frozen) = self.frozen_note(slot) {
                 let (at, anchor) = if corner == Align2::RIGHT_TOP {
@@ -793,14 +872,12 @@ impl App {
                         Align2::LEFT_CENTER,
                     )
                 };
-                view::pill(&painter, at, anchor, frozen);
+                placed.push(view::pill(&painter, at, anchor, frozen));
             }
-            rect
         };
-        vec![
-            letter(areas[0], Align2::LEFT_TOP, first),
-            letter(areas[1], end, last),
-        ]
+        letter(areas[0], Align2::LEFT_TOP, first);
+        letter(areas[1], end, last);
+        placed
     }
 
     /// What to write on a picture that stands still.
@@ -814,13 +891,7 @@ impl App {
     }
 
     /// Says how B sits on A, and clears it.
-    fn alignment_chip(
-        &mut self,
-        ui: &mut Ui,
-        visible: Rect,
-        letters: &[Rect],
-        divided: Option<(Reveal, Pos2)>,
-    ) {
+    fn alignment_chip(&mut self, ui: &mut Ui, visible: Rect, taken: &[Rect]) {
         let alignment = self.settings.alignment;
         let mut text = "B moved".to_owned();
         if (alignment.scale - 1.0).abs() >= 0.0005 {
@@ -832,21 +903,10 @@ impl App {
         let font = egui::FontId::proportional(13.0);
         let galley = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
         let size = vec2(galley.size().x + 44.0, 28.0);
-        let mut rect = Align2::LEFT_BOTTOM.align_size_within_rect(size, visible.shrink(INSET));
-        // Out of the way of a letter or the divider.
-        if let Some(letter) = letters.iter().find(|l| l.expand(8.0).intersects(rect)) {
-            rect = rect.translate(vec2(letter.max.x + 10.0 - rect.min.x, 0.0));
-        }
-        let near = rect.expand(10.0);
-        match divided {
-            Some((Reveal::LeftRight, at)) if near.x_range().contains(at.x) => {
-                rect = rect.translate(vec2(at.x + INSET - rect.min.x, 0.0));
-            }
-            Some((Reveal::TopBottom, at)) if near.y_range().contains(at.y) => {
-                rect = rect.translate(vec2(0.0, at.y - INSET - rect.max.y));
-            }
-            _ => {}
-        }
+        let area = visible.shrink(INSET);
+        let Some(rect) = view::free_spot(size, area, Align2::LEFT_BOTTOM, taken) else {
+            return;
+        };
         let painter = ui.painter_at(visible);
         painter.rect_filled(rect, 6.0, Color32::from_black_alpha(175));
         let at = pos2(rect.min.x + 10.0, rect.center().y - galley.size().y / 2.0);
@@ -1107,12 +1167,13 @@ fn show_grips(painter: &Painter, place: Place, response: &Response) {
     let (corners, turn) = place.grips();
     let pointer = response.hover_pos();
     let size = |p: Pos2| match pointer {
-        Some(pointer) if (p - pointer).length() < 16.0 => 9.0,
+        Some(pointer) if (p - pointer).length() < 16.0 => 8.5,
         _ => 7.0,
     };
     let edge = Stroke::new(2.0_f32, COLORS[1]);
-    for p in corners {
-        let square = Rect::from_center_size(p, Vec2::splat(2.0 * size(p)));
+    for (p, whole) in corners {
+        let size = if whole { size(p) } else { size(p) * 0.7 };
+        let square = Rect::from_center_size(p, Vec2::splat(2.0 * size));
         painter.rect(square, 3.0, Color32::WHITE, edge, StrokeKind::Inside);
     }
     painter.circle(turn, size(turn) + 4.0, Color32::WHITE, edge);

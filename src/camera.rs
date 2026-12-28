@@ -152,7 +152,7 @@ impl Format {
 
     // Prefer compressed video for two cameras sharing a USB controller.
     // Without an explicit choice, take the sharpest mode that is still smooth.
-    fn score(self, wanted: Option<[usize; 2]>) -> (bool, bool, bool, usize, u32) {
+    pub fn score(self, wanted: Option<[usize; 2]>) -> (bool, bool, bool, usize, u32) {
         let pixels = self.size[0] * self.size[1];
         (
             wanted == Some(self.size),

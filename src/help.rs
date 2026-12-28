@@ -22,7 +22,7 @@ const LEFT: [Group; 2] = [
         &[
             ("A", "Auto-align"),
             ("C", "Pick the color to align by"),
-            ("D", "Adjust B by hand"),
+            ("D", "Adjust B"),
             ("Arrows", "Nudge B (with Shift, further)"),
             ("Ctrl+Scroll", "Resize B"),
             ("Shift+Scroll", "Turn B"),
@@ -49,6 +49,7 @@ const RIGHT: [Group; 3] = [
             ("Shift+S", "Save side by side"),
             ("Ctrl+C", "Copy the picture"),
             ("M", "Measure, set the scale"),
+            ("Delete", "Remove the chosen line"),
         ],
     ),
     (

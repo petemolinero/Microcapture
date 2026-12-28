@@ -5,6 +5,7 @@ use eframe::egui::{Color32, ColorImage, Pos2, Rect, Vec2, pos2, vec2};
 use crate::{
     picture::Mix,
     theme::{COLORS, INK, LETTERS, colors},
+    view,
 };
 
 /// A measured line on a saved picture, in pixels.
@@ -81,8 +82,8 @@ impl Canvas {
         }
     }
 
-    /// A measured line with its length next to it.
-    fn ruler(&mut self, font: &FontVec, line: &Line, unit: f32) {
+    /// A measured line.
+    fn ruler(&mut self, line: &Line, unit: f32) {
         self.clip = line.area;
         let [from, to] = line.ends;
         let tick = (to - from).normalized().rot90() * unit * 0.45;
@@ -96,9 +97,28 @@ impl Canvas {
                 self.stroke(part, (unit * width).max(1.5), color, amount);
             }
         }
+        self.clip = Rect::EVERYTHING;
+    }
+
+    /// The length of a line next to it, clear of the other `lines` and of the
+    /// labels in `taken`.
+    fn length(
+        &mut self,
+        font: &FontVec,
+        line: &Line,
+        unit: f32,
+        lines: &[[Pos2; 2]],
+        taken: &mut Vec<Rect>,
+    ) {
+        let area = line.area.shrink(unit * 0.3);
+        let Some(ends) = view::clip_line(line.ends, area) else {
+            return;
+        };
+        self.clip = line.area;
         let size = unit * 0.95;
         let plate = vec2(width(font, size, &line.text) + unit, unit * 1.5);
-        let place = beside(line.ends, plate, unit * 0.6);
+        let place = beside(ends, plate, unit * 0.6, area, lines, taken);
+        taken.push(place);
         self.fill(place, unit * 0.3, Color32::BLACK, 0.7);
         let at = pos2(place.min.x + unit * 0.5, place.center().y);
         self.text(font, size, at, &line.text, Color32::WHITE);
@@ -162,8 +182,16 @@ fn fitted(font: &FontVec, size: f32, text: &str, most: f32) -> String {
     short.trim_end().to_owned() + "…"
 }
 
-/// Where a label goes next to the middle of a line, `gap` clear of it.
-pub fn beside([from, to]: [Pos2; 2], size: Vec2, gap: f32) -> Rect {
+/// Where a label goes next to a line, `gap` clear of it and inside the `area`.
+/// It is at the middle unless other `lines` or labels in `taken` are there.
+pub fn beside(
+    [from, to]: [Pos2; 2],
+    size: Vec2,
+    gap: f32,
+    area: Rect,
+    lines: &[[Pos2; 2]],
+    taken: &[Rect],
+) -> Rect {
     let normal = (to - from).normalized().rot90();
     let up = if normal.y > 0.0 || (normal.y == 0.0 && normal.x < 0.0) {
         -normal
@@ -171,8 +199,25 @@ pub fn beside([from, to]: [Pos2; 2], size: Vec2, gap: f32) -> Rect {
         normal
     };
     let reach = (up.x.abs() * size.x + up.y.abs() * size.y) / 2.0;
-    let middle = from + (to - from) / 2.0;
-    Rect::from_center_size(middle + up * (reach + gap), size)
+    let along = [0.5, 0.35, 0.65, 0.2, 0.8, 0.05, 0.95];
+    let places = along.map(|t| {
+        let at = from + (to - from) * t;
+        [1.0, -1.0].map(|side| Rect::from_center_size(at + up * side * (reach + gap), size))
+    });
+    let free = |place: &Rect| {
+        let apart = place.expand(gap * 0.4);
+        area.contains_rect(*place) && !taken.iter().any(|r| r.intersects(apart))
+    };
+    let uncrossed = |place: &Rect| {
+        let crosses = |line: &[Pos2; 2]| view::clip_line(*line, *place).is_some();
+        !lines.iter().any(crosses)
+    };
+    let places = places.as_flattened();
+    let place = (places.iter().find(|p| free(p) && uncrossed(p)))
+        .or_else(|| places.iter().find(|p| free(p)))
+        .unwrap_or(&places[0]);
+    let most = (area.max - size).max(area.min);
+    Rect::from_min_size(place.min.clamp(area.min, most), size)
 }
 
 /// The size of the marks and the text for a picture this large.
@@ -204,7 +249,12 @@ pub fn add(image: ColorImage, lines: &[Line], caption: Option<&Caption>) -> Colo
         clip: Rect::EVERYTHING,
     };
     for line in lines {
-        canvas.ruler(&strong, line, unit);
+        canvas.ruler(line, unit);
+    }
+    let ends: Vec<_> = lines.iter().map(|line| line.ends).collect();
+    let mut taken = Vec::new();
+    for line in lines {
+        canvas.length(&strong, line, unit, &ends, &mut taken);
     }
     let Some(caption) = caption else {
         return canvas.image;
@@ -386,12 +436,38 @@ mod tests {
     fn labels_stay_clear_of_their_line() {
         let size = vec2(60.0, 26.0);
         for i in 0..36 {
-            let end = pos2(100.0, 100.0) + Vec2::angled(i as f32 / 36.0 * 6.2832) * 90.0;
-            let place = beside([pos2(100.0, 100.0), end], size, 10.0);
+            let end =
+                pos2(100.0, 100.0) + Vec2::angled(i as f32 / 36.0 * std::f32::consts::TAU) * 90.0;
+            let place = beside(
+                [pos2(100.0, 100.0), end],
+                size,
+                10.0,
+                Rect::EVERYTHING,
+                &[],
+                &[],
+            );
             for t in 0..=20 {
                 let on_line = pos2(100.0, 100.0).lerp(end, t as f32 / 20.0);
                 assert!(place.distance_to_pos(on_line) > 7.0, "{i}");
             }
+        }
+    }
+
+    #[test]
+    fn labels_stay_clear_of_each_other() {
+        let size = vec2(110.0, 26.0);
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 500.0));
+        let lines = [
+            [pos2(300.0, 300.0), pos2(520.0, 300.0)],
+            [pos2(270.0, 380.0), pos2(465.0, 215.0)],
+            [pos2(300.0, 320.0), pos2(520.0, 320.0)],
+        ];
+        let mut taken = Vec::new();
+        for line in lines {
+            let place = beside(line, size, 10.0, area, &lines, &taken);
+            assert!(!taken.iter().any(|r: &Rect| r.intersects(place)));
+            assert!(!lines.iter().any(|l| view::clip_line(*l, place).is_some()));
+            taken.push(place);
         }
     }
 

@@ -4,6 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use eframe::egui::Pos2;
+
 use crate::picture::{Alignment, Orientation};
 
 /// Everything that undo brings back.
@@ -12,9 +14,18 @@ pub struct Arrangement {
     pub alignment: Alignment,
     pub orientations: BTreeMap<String, Orientation>,
     pub slots: [Option<String>; 2],
+    /// Measured lines on the pictures of each device that has any.
+    pub lines: BTreeMap<String, Vec<[Pos2; 2]>>,
 }
 
 impl Arrangement {
+    /// Whether the pictures lie as they did, whatever is drawn on them.
+    pub fn is_same_view(&self, other: &Self) -> bool {
+        self.alignment == other.alignment
+            && self.orientations == other.orientations
+            && self.slots == other.slots
+    }
+
     /// Whether both show the same pictures, in either order.
     fn is_comparable(&self, other: &Self) -> bool {
         let [a, b] = &self.slots;

@@ -46,6 +46,8 @@ pub struct Settings {
     pub tab: Tab,
     pub reveal: Reveal,
     pub split: f32,
+    /// How much of B is in the blend.
+    pub blend: f32,
     /// Whether the hidden microscope shows faintly through a split.
     pub onion: bool,
     /// How strongly it shows: 0.5 is an even mix, and 1 hides the other.
@@ -73,6 +75,7 @@ impl Default for Settings {
             tab: Tab::Live,
             reveal: Reveal::LeftRight,
             split: 0.5,
+            blend: 0.5,
             onion: false,
             onion_strength: 0.3,
             contrast: 1.0,

@@ -42,14 +42,16 @@ Press `F1` in the app for this list.
 | Blink | `B` in Compare |
 | Auto-align | `A` in Compare |
 | Pick the color to align by | `C` in Compare |
-| Adjust B by hand | `D` in Compare |
+| Adjust B | `D` in Compare |
+| Remove the chosen line | `Delete` while measuring |
 
 **Auto-align** lines B up with A by itself, using the pictures at that moment.
 It handles any turn, sizes from about half to double, and different lighting,
 but not mirror images. It ignores matches that rest only on repeating parts,
 such as ruled lines. It says whether fine detail, the general pattern or only
 similar shapes lined up, and leaves B alone if it finds none. **Undo** goes back.
-If it misses, move B close by hand and try again: it also searches around there.
+If it misses, move B close with **Adjust** and try again: it also searches around
+there. **Blink** in the message flips between the two to check the result by eye.
 
 **Pick color** makes auto-align look only at what has a certain color, for example
 ink and not the lines on the paper. Click it, then click that color in either
@@ -60,16 +62,20 @@ pictures for a moment, to show how well it meets.
 Patterns that repeat or look alike at any turn, such as rings, are the hardest.
 Lining up is not proof that two samples are the same.
 
-**Adjust by hand** puts handles on B. Drag it to move it, a corner to resize it
+**Adjust** puts handles on B. Drag it to move it, a corner to resize it
 and the round handle to turn it. `Ctrl` and scroll resizes, `Shift` and scroll
 turns, and the arrow keys nudge by a pixel, or ten with `Shift`.
 
-**Measure** shows how long something is after dragging across it. The microscopes
-do not report their magnification, so lengths are in pixels at first. Measure
-something you know, such as a millimeter on a ruler, enter its real length and
-choose **Set scale**. Lengths are then real and a scale bar appears, also in saved
-pictures. `500 µm` and `2 cm` work too. Lines on the screen are saved with it. **Use for both** gives the other microscope the same scale. Set it again
-after changing the magnification.
+**Measure** shows how long something is after dragging across it. Each drag adds a
+line. Drag an end to correct it, and click a length to choose its line, which the
+cross next to it removes. Undo works for lines too. They stay in view and on saved
+pictures when you are done, unless you turn off the eye.
+
+The microscopes do not report their magnification, so lengths are in pixels at
+first. Measure something you know, such as a millimeter on a ruler, type its real
+length and press Enter. Lengths are then real and a scale bar appears, also in
+saved pictures. `500 µm` and `2 cm` work too. **Use for both** gives the other
+microscope the same scale. Set it again after changing the magnification.
 
 **A saved picture** in a microscope's `···` menu shows a picture from disk in its
 place, to compare with an earlier one. Dropping a picture on the left

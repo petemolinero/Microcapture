@@ -10,7 +10,6 @@ use crate::{
     app::{Action, App, GAP, What, menu, menu_item},
     settings::is_file,
     theme::{self, COLORS, HEIGHT, Icon, LETTERS, RADIUS, Tool, badge, colors, strong},
-    view,
 };
 
 /// How a microscope is doing, in a word. A pause symbol stands for the dot.
@@ -261,7 +260,13 @@ fn more_menu(app: &App, ui: &Ui, slot: usize, button: &egui::Response, actions: 
             let modes = app.feeds[slot].modes.iter().map(|m| (Some(m.size), m.fps));
             for (option, fps) in std::iter::once((None, 0)).chain(modes) {
                 let (text, rate) = match option {
-                    None => ("Automatic".to_owned(), "smooth".to_owned()),
+                    None => {
+                        let modes = app.feeds[slot].modes.iter();
+                        let best = modes.max_by_key(|m| m.score(None));
+                        let [w, h] = best.map_or([0, 0], |m| m.size);
+                        let told = best.map(|m| format!("{w} × {h}, {} fps", m.fps));
+                        ("Automatic".to_owned(), told.unwrap_or_default())
+                    }
                     Some([w, h]) => (format!("{w} × {h}"), format!("{fps} fps")),
                 };
                 if menu_item(ui, &text, &rate, size == option, true).clicked() {
@@ -297,7 +302,7 @@ pub fn placeholder(app: &App, painter: &Painter, area: Rect, slot: usize) {
         (_, Some(_)) => (
             Icon::Unplugged,
             format!("Lost {}", app.name(slot)),
-            "Check its cable. The picture returns by itself.",
+            "Check its cable.\nThe picture returns by itself.",
         ),
         _ => (
             Icon::Camera,
@@ -305,13 +310,6 @@ pub fn placeholder(app: &App, painter: &Painter, area: Rect, slot: usize) {
             "This takes a moment.",
         ),
     };
-    // The last picture, faintly, so it is clear what is missing.
-    if let Some(lost) = &feed.lost {
-        let size = app.orientation(slot).size(lost.size());
-        let size = size * crate::picture::fit(size, area.size());
-        let corners = view::corners(Rect::from_center_size(area.center(), size), |p| p);
-        view::draw(painter, lost, corners, app.orientation(slot), 0.25);
-    }
     // A card over that picture, or just the words on the empty backdrop.
     const PAD: egui::Vec2 = vec2(24.0, 20.0);
     const ICON: f32 = 30.0;

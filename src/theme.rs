@@ -40,7 +40,7 @@ pub struct Colors {
     /// Recesses, such as the track of a row of choices.
     well: Color32,
     /// What floats above everything.
-    floating: Color32,
+    pub floating: Color32,
     pub line: Color32,
     faint: Color32,
     pub text: Color32,
@@ -271,6 +271,7 @@ pub enum Icon {
     Center,
     Down,
     Unplugged,
+    Trash,
 }
 
 impl Icon {
@@ -303,6 +304,7 @@ impl Icon {
             Icon::Layers => '\u{E81E}',
             Icon::Blink => '\u{E7B3}',
             Icon::Down => '\u{E70D}',
+            Icon::Trash => '\u{E74D}',
             Icon::Unplugged => '\u{EB55}',
             _ => return None,
         })
@@ -444,6 +446,8 @@ pub struct Tool<'a> {
     hint: &'a str,
     key: &'a str,
     at_least: f32,
+    /// Whether it joins another button on its left, and on its right.
+    joined: [bool; 2],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -466,6 +470,7 @@ impl<'a> Tool<'a> {
             hint: "",
             key: "",
             at_least: 0.0,
+            joined: [false; 2],
         }
     }
 
@@ -492,6 +497,12 @@ impl<'a> Tool<'a> {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Looks like one button together with the one on its left or right.
+    pub fn joined(mut self, left: bool, right: bool) -> Self {
+        self.joined = [left, right];
         self
     }
 
@@ -577,9 +588,16 @@ impl Widget for Tool<'_> {
         let pressed = response.is_pointer_button_down_on() as u8 as f32;
         let shown = rect.shrink(pressed);
         let painter = ui.painter();
+        let [left, right] = self.joined.map(|j| if j { 1 } else { RADIUS });
+        let corners = CornerRadius {
+            nw: left,
+            sw: left,
+            ne: right,
+            se: right,
+        };
         painter.rect(
             shown,
-            RADIUS,
+            corners,
             fill,
             Stroke::new(1.0_f32, line),
             StrokeKind::Inside,

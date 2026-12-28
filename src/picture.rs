@@ -344,12 +344,19 @@ fn notes(path: &Path) -> Option<Notes> {
 
 /// Opens a picture, without its caption if it has one.
 pub fn load(path: &Path) -> Result<(ColorImage, Notes)> {
-    let image = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .decode()?
+    let image = image::ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .context("The file could not be read")?
+        .decode()
+        .map_err(|_| {
+            anyhow::anyhow!("The file is damaged or not a picture. Try a PNG or JPEG file.")
+        })?
         .into_rgb8();
     let mut size = [image.width() as usize, image.height() as usize];
-    anyhow::ensure!(size[0] >= 16 && size[1] >= 16, "The picture is too small");
+    anyhow::ensure!(
+        size[0] >= 16 && size[1] >= 16,
+        "The picture is too small to show."
+    );
     let notes = notes(path).unwrap_or_default();
     size[1] = notes.height.map_or(size[1], |h| h.clamp(16, size[1]));
     let pixels = &image.as_raw()[..size[0] * size[1] * 3];

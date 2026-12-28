@@ -36,8 +36,8 @@ pub enum Reply {
     Open(PathBuf),
     ShowInFolder(PathBuf),
     Copy(Arc<ColorImage>),
-    /// Uses this width of the picture in millimeters for both microscopes.
-    ScaleBoth(f32),
+    /// Switches back and forth between the two.
+    Blink,
 }
 
 struct Button {
@@ -88,6 +88,8 @@ pub struct Spot {
     pub form: Form,
 }
 
+/// How far a second picture sticks out from behind the first, in widths.
+const BEHIND: f32 = 0.35;
 /// Seconds to appear, and to go away.
 const FADE: f32 = 0.18;
 /// The padding in `floating`.
@@ -130,8 +132,9 @@ impl Toast {
         self.button(Some(Icon::Undo), "Undo", "", Reply::Undo)
     }
 
-    pub fn offer(self, text: &'static str, reply: Reply) -> Self {
-        self.button(None, text, "", reply)
+    pub fn blinkable(self) -> Self {
+        let about = "Switch back and forth to check the match by eye";
+        self.button(Some(Icon::Blink), "Blink", about, Reply::Blink)
     }
 
     /// Waits until what it is about has been seen.
@@ -254,7 +257,7 @@ impl Toast {
         let lead = if self.pictures.is_empty() {
             18.0
         } else {
-            self.pictures.len() as f32 * (PICTURE + 4.0) - 4.0
+            self.stack(PICTURE)
         };
         let close = HEIGHT + 2.0;
         let title = ui
@@ -295,6 +298,11 @@ impl Toast {
         self.close(ui, close, keep);
     }
 
+    /// How wide its pictures are together, partly behind each other.
+    fn stack(&self, size: f32) -> f32 {
+        size + (self.pictures.len() as f32 - 1.0) * size * BEHIND
+    }
+
     /// The pictures it is about, or a symbol. `at` is the middle of the left.
     fn lead(&self, ui: &Ui, at: Pos2, size: f32) {
         if self.pictures.is_empty() {
@@ -308,8 +316,12 @@ impl Toast {
         }
         for (i, picture) in self.pictures.iter().enumerate() {
             let shown = picture.size_vec2() * (size / picture.size_vec2().max_elem());
-            let x = i as f32 * (size + 4.0) + size / 2.0;
+            let x = i as f32 * size * BEHIND + size / 2.0;
             let place = Rect::from_center_size(at + vec2(x, 0.0), shown);
+            if i > 0 {
+                let edge = place.expand(2.0);
+                ui.painter().rect_filled(edge, 4.0, colors().floating);
+            }
             egui::Image::new((picture.id(), shown))
                 .corner_radius(3)
                 .paint_at(ui, place);
@@ -348,7 +360,7 @@ impl Toast {
         let lead = if self.pictures.is_empty() {
             18.0
         } else {
-            count * (PICTURE + 4.0) - 4.0
+            self.stack(PICTURE)
         };
         let widths: Vec<f32> = self.buttons.iter().map(|b| b.tool().width(ui)).collect();
         let row = widths.iter().map(|w| w + 4.0).sum::<f32>() - 4.0;
@@ -356,21 +368,15 @@ impl Toast {
         let taken = lead + 12.0 + 8.0 + CLOSE + if beside { 16.0 + row } else { 0.0 };
         let whole = spot.width - 2.0 * PADDING;
         let most = (whole - taken).max(40.0);
-        // Too narrow for the text to stay beside the symbol.
-        let slim = card && most < 170.0;
         let c = colors();
         let layout =
             |text: &str, font, color, most| ui.painter().layout(text.into(), font, color, most);
         let title = layout(&self.title, strong(14.0), c.bold, most);
         let font = FontId::proportional(13.0);
-        let text = layout(&self.text, font, c.weak, if slim { whole } else { most });
+        let text = layout(&self.text, font, c.weak, most);
         let line = title.rows.first().map_or(19.0, |row| row.rect.height());
         let picture_height = if count > 0.0 { PICTURE } else { 0.0 };
-        let below_title = if slim {
-            title.size().y.max(picture_height) + 6.0
-        } else {
-            title.size().y + 2.0
-        };
+        let below_title = title.size().y + 2.0;
         let words = vec2(
             title.size().x.max(text.size().x),
             below_title + text.size().y,
@@ -401,19 +407,19 @@ impl Toast {
         };
         self.lead(ui, pos2(rect.min.x, lead_y), PICTURE);
         let x = rect.min.x + lead + 12.0;
-        let text_x = if slim { rect.min.x } else { x };
         ui.painter().galley(pos2(x, top), title, c.bold);
-        let at = pos2(text_x, top + below_title);
+        let at = pos2(x, top + below_title);
         ui.painter().galley(at, text, c.weak);
 
         let at = if card {
-            pos2(text_x, rect.max.y - HEIGHT)
+            pos2(x, rect.max.y - HEIGHT)
         } else {
             let x = rect.max.x - 8.0 - CLOSE - row;
             pos2(x, rect.center().y - HEIGHT / 2.0)
         };
         self.row(ui, at, &widths, replies, keep);
-        let close = pos2(rect.max.x - CLOSE / 2.0 + 4.0, middle);
+        // The cross itself ends at the padding.
+        let close = pos2(rect.max.x - 6.0, middle);
         let close = Rect::from_center_size(close, vec2(CLOSE + 8.0, HEIGHT));
         self.close(ui, close, keep);
     }
