@@ -1,6 +1,6 @@
 //! Writes on saved pictures what they show, so they still make sense later.
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
-use eframe::egui::{Color32, ColorImage, Pos2, Rect, pos2, vec2};
+use eframe::egui::{Color32, ColorImage, Pos2, Rect, Vec2, pos2, vec2};
 
 use crate::{
     picture::Mix,
@@ -17,8 +17,9 @@ pub struct Caption {
     pub marks: [Option<Pos2>; 2],
     /// Where one picture ends and the other begins.
     pub divider: Option<Mix>,
-    /// The length of the scale bar in pixels, and what it stands for.
-    pub scale: Option<(f32, String)>,
+    /// Scale bars: their length in pixels, what it stands for, and the right
+    /// edge of their picture.
+    pub scales: Vec<(f32, String, f32)>,
     /// Where the second picture starts, if they are next to each other.
     pub second: Option<f32>,
 }
@@ -42,8 +43,11 @@ impl Canvas {
         for y in rect.min.y.floor() as i32..rect.max.y.ceil() as i32 {
             for x in rect.min.x.floor() as i32..rect.max.x.ceil() as i32 {
                 let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
-                let outside = (p - inner.clamp(p)).length() - radius;
-                self.mix(x, y, color, amount * (0.5 - outside));
+                // How far outside the shape, or how far inside if negative.
+                let from_edge = (p - inner.center()).abs() - inner.size() / 2.0;
+                let outside =
+                    from_edge.max(Vec2::ZERO).length() + from_edge.max_elem().min(0.0) - radius;
+                self.mix(x, y, color, amount * (0.5 - outside).clamp(0.0, 1.0));
             }
         }
     }
@@ -140,10 +144,10 @@ pub fn add(image: ColorImage, caption: &Caption) -> ColorImage {
             canvas.badge(&strong, mark, slot);
         }
     }
-    if let Some((length, text)) = &caption.scale {
+    for (length, text, edge) in &caption.scales {
         let size = unit * 0.95;
         let text_width = width(&strong, size, text);
-        let right = wide - unit;
+        let right = edge - unit;
         let middle = right - length.max(text_width) / 2.0;
         let bottom = high - unit;
         let back = Rect::from_min_max(
@@ -247,14 +251,17 @@ mod tests {
             details: "Left / right".into(),
             marks: [None, None],
             divider: None,
-            scale: None,
+            scales: vec![(80.0, "1 mm".into(), 400.0)],
             second: None,
         };
         let out = add(image, &caption);
         assert_eq!(out.size[0], 400);
         assert!(out.size[1] > 330);
         let same = |p: &Color32| *p == Color32::from_rgb(200, 100, 50);
-        assert!(out.pixels[..400 * 300].iter().all(same));
+        assert!(out.pixels[..400 * 200].iter().all(same));
+        // The bar itself is white, on a plate that lets the picture through.
+        assert!(out.pixels.contains(&Color32::WHITE));
+        assert!(!out.pixels.contains(&Color32::BLACK));
         assert!(!out.pixels[400 * 300..].iter().any(same));
     }
 }

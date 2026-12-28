@@ -442,6 +442,7 @@ pub struct Tool<'a> {
     selected: bool,
     hint: &'a str,
     key: &'a str,
+    at_least: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -463,6 +464,7 @@ impl<'a> Tool<'a> {
             selected: false,
             hint: "",
             key: "",
+            at_least: 0.0,
         }
     }
 
@@ -492,6 +494,31 @@ impl<'a> Tool<'a> {
         self
     }
 
+    /// Keeps its width when the text changes.
+    pub fn at_least(mut self, width: f32) -> Self {
+        self.at_least = width;
+        self
+    }
+
+    pub fn width(&self, ui: &Ui) -> f32 {
+        let text = ui
+            .painter()
+            .layout_no_wrap(self.text.into(), self.font(), Color32::WHITE);
+        let width = match (self.icon.is_some(), self.text.is_empty()) {
+            (true, true) => HEIGHT + 2.0,
+            (true, false) => text.size().x + 43.0,
+            _ => text.size().x + 24.0,
+        };
+        width.ceil().max(self.at_least)
+    }
+
+    fn font(&self) -> FontId {
+        match self.look {
+            Look::Primary => strong(14.0),
+            _ => FontId::proportional(14.0),
+        }
+    }
+
     /// What it does, and the key that does the same.
     pub fn hint(mut self, hint: &'a str, key: &'a str) -> Self {
         (self.hint, self.key) = (hint, key);
@@ -502,20 +529,10 @@ impl<'a> Tool<'a> {
 impl Widget for Tool<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let galley = (!self.text.is_empty()).then(|| {
-            let font = if self.look == Look::Primary {
-                strong(14.0)
-            } else {
-                FontId::proportional(14.0)
-            };
             ui.painter()
-                .layout_no_wrap(self.text.into(), font, Color32::PLACEHOLDER)
+                .layout_no_wrap(self.text.into(), self.font(), Color32::PLACEHOLDER)
         });
-        let text_width = galley.as_ref().map_or(0.0, |g| g.size().x);
-        let width = match (self.icon.is_some(), galley.is_some()) {
-            (true, false) => HEIGHT + 2.0,
-            (true, true) => text_width + 43.0,
-            _ => text_width + 22.0,
-        };
+        let width = self.width(ui);
         let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
         let name = if self.text.is_empty() {
             self.hint
@@ -566,7 +583,9 @@ impl Widget for Tool<'_> {
             Stroke::new(1.0_f32, line),
             StrokeKind::Inside,
         );
-        let mut x = rect.min.x + 11.0;
+        let used = galley.as_ref().map_or(0.0, |g| g.size().x);
+        let used = used + if self.icon.is_some() { 21.0 } else { 0.0 };
+        let mut x = (rect.center().x - used / 2.0).round();
         if let Some(icon) = self.icon {
             let center = if galley.is_some() {
                 pos2(x + 7.0, rect.center().y)
@@ -577,11 +596,26 @@ impl Widget for Tool<'_> {
             x += 21.0;
         }
         if let Some(galley) = galley {
-            let y = rect.center().y - galley.size().y / 2.0;
+            let y = (rect.center().y - galley.size().y / 2.0).floor();
             painter.galley_with_override_text_color(pos2(x, y), galley, color);
         }
         hint(response, self.hint, self.key)
     }
+}
+
+/// The same as `hint`, for something wide.
+pub fn hint_at_pointer(response: Response, text: &str, key: &str) -> Response {
+    response.on_hover_ui_at_pointer(|ui| tip(ui, text, key))
+}
+
+fn tip(ui: &mut Ui, text: &str, key: &str) {
+    ui.set_max_width(380.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(text);
+        if !key.is_empty() {
+            keycap(ui, key);
+        }
+    });
 }
 
 /// A tooltip that also teaches the shortcut.
@@ -589,15 +623,7 @@ pub fn hint(response: Response, text: &str, key: &str) -> Response {
     if text.is_empty() {
         return response;
     }
-    let show = |ui: &mut Ui| {
-        ui.set_max_width(300.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(text);
-            if !key.is_empty() {
-                keycap(ui, key);
-            }
-        });
-    };
+    let show = |ui: &mut Ui| tip(ui, text, key);
     response.on_hover_ui(show).on_disabled_hover_ui(show)
 }
 
@@ -784,7 +810,7 @@ pub fn floating() -> egui::Frame {
         .fill(colors().floating)
         .stroke(Stroke::new(1.0_f32, colors().line))
         .corner_radius(9)
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .shadow(Shadow {
             offset: [0, 4],
             blur: 16,

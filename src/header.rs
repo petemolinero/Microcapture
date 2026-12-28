@@ -1,29 +1,34 @@
 //! The line above each picture: which microscope it is, and its controls.
 use eframe::egui::{
-    self, Align, Align2, Color32, Layout, Painter, Rect, Sense, Stroke, TextEdit, Ui, pos2, vec2,
+    self, Align, Color32, Layout, Painter, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    WidgetInfo, WidgetType, pos2,
+    text::{LayoutJob, TextWrapping},
+    vec2,
 };
 
 use crate::{
     app::{Action, App, GAP, What, menu, menu_item},
     settings::is_file,
-    theme::{COLORS, HEIGHT, Icon, LETTERS, Tool, badge, colors, strong},
+    theme::{COLORS, HEIGHT, Icon, LETTERS, RADIUS, Tool, badge, colors, strong},
+    view,
 };
 
-/// How a microscope is doing, in a word.
-fn status(app: &App, slot: usize) -> (&'static str, Color32) {
+/// How a microscope is doing, in a word. A pause symbol stands for the dot.
+fn status(app: &App, slot: usize) -> (&'static str, Color32, bool) {
+    let c = colors();
     let feed = &app.feeds[slot];
     if feed.device.is_none() {
-        ("Not connected", colors().weak)
+        ("Not connected", c.weak, false)
     } else if feed.still {
-        ("Saved picture", COLORS[slot])
+        ("Saved picture", c.weak, false)
     } else if feed.frozen {
-        ("Frozen", COLORS[slot])
+        ("Frozen", c.text, true)
     } else if feed.error.is_some() {
-        ("Reconnecting", colors().warning)
+        ("Reconnecting", c.warning, false)
     } else if feed.image.is_none() {
-        ("Connecting", colors().weak)
+        ("Connecting", c.weak, false)
     } else {
-        ("Live", colors().good)
+        ("Live", c.good, false)
     }
 }
 
@@ -38,7 +43,15 @@ pub fn show(app: &mut App, ui: &mut Ui, slot: usize, actions: &mut Vec<Action>) 
             ui.spacing_mut().item_spacing.x = 4.0;
             controls(app, ui, slot, actions);
             ui.add_space(GAP);
-            show_status(app, ui, slot);
+            // The name matters more than the word when both do not fit.
+            let wide = |text: String, font| {
+                let line = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
+                line.size().x
+            };
+            let status = wide(status(app, slot).0.into(), egui::FontId::proportional(13.0));
+            let name_width = wide(app.name(slot), strong(15.0));
+            let word = ui.available_width() >= name_width + 12.0 + GAP + 14.0 + status;
+            show_status(app, ui, slot, word);
             ui.add_space(GAP);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 name(app, ui, slot);
@@ -52,36 +65,84 @@ fn name(app: &mut App, ui: &mut Ui, slot: usize) {
         ui.label(egui::RichText::new(format!("Microscope {}", LETTERS[slot])).color(colors().weak));
         return;
     };
-    // Looks like a title until it is pointed at.
-    let visuals = ui.visuals_mut();
-    visuals.extreme_bg_color = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-    let hint = format!("Microscope {}", LETTERS[slot]);
+    let id = ui.id().with(("name", slot));
+    let before = id.with("before");
     let width = ui.available_width().min(320.0);
-    ui.add(
-        TextEdit::singleline(&mut app.settings.scope(&device).name)
-            .id_salt(("name", slot))
-            .hint_text(hint)
+    let ctx = ui.ctx().clone();
+    if ctx.memory(|m| m.has_focus(id)) || ctx.data(|d| d.get_temp::<String>(before).is_some()) {
+        let field = TextEdit::singleline(&mut app.settings.scope(&device).name)
+            .id(id)
+            .hint_text(format!("Microscope {}", LETTERS[slot]))
             .font(strong(15.0))
             .text_color(colors().bold)
             .margin(vec2(6.0, 5.0))
-            .desired_width(width - 12.0),
-    )
-    .on_hover_text("Click to rename");
+            .desired_width(width - 12.0);
+        let field = ui.add(field);
+        if field.lost_focus() {
+            let old = ctx.data_mut(|d| d.remove_temp::<String>(before));
+            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && let Some(old) = old
+            {
+                app.settings.scope(&device).name = old;
+            }
+        }
+        return;
+    }
+    // Looks like a title until it is clicked.
+    let name = app.name(slot);
+    let mut job = LayoutJob::simple_singleline(name.clone(), strong(15.0), colors().bold);
+    job.wrap = TextWrapping::truncate_at_width(width - 12.0);
+    let galley = ui.painter().layout_job(job);
+    let size = vec2(galley.size().x + 12.0, HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &name));
+    if response.hovered() || response.has_focus() {
+        let line = Stroke::new(1.0_f32, colors().line);
+        let fill = colors().raised;
+        ui.painter()
+            .rect(rect, RADIUS, fill, line, StrokeKind::Inside);
+    }
+    let at = pos2(
+        rect.min.x + 6.0,
+        (rect.center().y - galley.size().y / 2.0).floor(),
+    );
+    let cut = galley.elided;
+    ui.painter().galley(at, galley, colors().bold);
+    if response.clicked() {
+        let end = egui::text::CCursor::new(name.chars().count());
+        let mut state = egui::text_edit::TextEditState::default();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+        state.cursor.set_char_range(Some(all));
+        state.store(&ctx, id);
+        ctx.data_mut(|d| d.insert_temp(before, app.settings.scope(&device).name.clone()));
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    let response = response.on_hover_cursor(egui::CursorIcon::Text);
+    if cut {
+        response.on_hover_text(format!("{name}\nClick to rename"));
+    } else {
+        response.on_hover_text("Click to rename");
+    }
 }
 
-fn show_status(app: &App, ui: &mut Ui, slot: usize) {
-    let (text, color) = status(app, slot);
+fn show_status(app: &App, ui: &mut Ui, slot: usize, word: bool) {
+    let (told, color, paused) = status(app, slot);
+    let text = if word { told } else { "" };
     let feed = &app.feeds[slot];
     let font = egui::FontId::proportional(13.0);
     let galley = ui
         .painter()
         .layout_no_wrap(text.into(), font, colors().weak);
-    let size = vec2(galley.size().x + 14.0, HEIGHT);
+    let wide = if word { galley.size().x + 14.0 } else { 10.0 };
+    let size = vec2(wide, HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let middle = rect.center().y;
     let dot = pos2(rect.min.x + 4.0, middle);
-    ui.painter().circle_filled(dot, 4.0, color);
+    if paused {
+        Icon::Pause.paint(ui.painter(), dot, 11.0, color);
+    } else {
+        ui.painter().circle_filled(dot, 4.0, color);
+    }
     let at = pos2(rect.min.x + 14.0, middle - galley.size().y / 2.0);
     ui.painter().galley(at, galley, colors().weak);
     let about = match (&feed.error, &feed.image) {
@@ -94,7 +155,13 @@ fn show_status(app: &App, ui: &mut Ui, slot: usize) {
             };
             format!("{w} × {h}{rate}")
         }
-        _ => return,
+        _ if word => return,
+        _ => String::new(),
+    };
+    let about = match (word, about.is_empty()) {
+        (true, _) => about,
+        (false, true) => told.to_owned(),
+        (false, false) => format!("{told}\n{about}"),
     };
     response.on_hover_text(about);
 }
@@ -109,14 +176,21 @@ fn controls(app: &mut App, ui: &mut Ui, slot: usize, actions: &mut Vec<Action>) 
     if ui.add_enabled(ready, save).clicked() {
         actions.push(Action::Save(What::One(slot), false));
     }
-    let (icon, about) = if feed.frozen {
-        (Icon::Play, "Go back to the live picture")
+    if feed.still {
+        let live = Tool::icon(Icon::Play).hint("Go back to the live microscope", "");
+        if ui.add(live).clicked() {
+            actions.push(Action::GoLive(slot));
+        }
     } else {
-        (Icon::Pause, "Hold this picture still")
-    };
-    let freeze = Tool::icon(icon).selected(feed.frozen).hint(about, "");
-    if ui.add_enabled(ready && !feed.still, freeze).clicked() {
-        feed.frozen = !feed.frozen;
+        let (icon, about) = if feed.frozen {
+            (Icon::Play, "Go back to the live picture")
+        } else {
+            (Icon::Pause, "Hold this picture still")
+        };
+        let freeze = Tool::icon(icon).selected(feed.frozen).hint(about, "");
+        if ui.add_enabled(ready, freeze).clicked() {
+            feed.frozen = !feed.frozen;
+        }
     }
     let connected = feed.device.is_some();
     let mirrored = app.orientation(slot).mirror;
@@ -142,7 +216,7 @@ fn more_menu(app: &App, ui: &Ui, slot: usize, button: &egui::Response, actions: 
                 .color(colors().weak),
         );
     };
-    menu(ui, "more", button, 260.0, |ui| {
+    menu(ui, "more", button, 280.0, |ui| {
         let mut chosen = None;
         title(ui, "Show");
         if app.devices.is_empty() {
@@ -150,7 +224,22 @@ fn more_menu(app: &App, ui: &Ui, slot: usize, button: &egui::Response, actions: 
         }
         for other in &app.devices {
             let ticked = device.as_ref() == Some(other);
-            if menu_item(ui, &other.label(), "", ticked, true).clicked() {
+            let port = match &other.port {
+                Some(port) => format!("USB port {port}"),
+                None => String::new(),
+            };
+            // Twins only differ by the name that was given to them.
+            let scope = app.settings.scopes.get(&other.link);
+            let name = scope.map(|s| s.name.trim()).filter(|n| !n.is_empty());
+            let name = name.unwrap_or(&other.name);
+            let taken = app.feeds[1 - slot].device.as_ref() == Some(other);
+            let told = port.strip_prefix("USB ").unwrap_or(&port);
+            let key = match (taken, name.ends_with(told)) {
+                (true, _) => format!("now {}", LETTERS[1 - slot]),
+                (_, true) => String::new(),
+                _ => port,
+            };
+            if menu_item(ui, name, &key, ticked, true).clicked() {
                 chosen = Some((!ticked).then(|| Action::Choose(slot, other.clone())));
             }
         }
@@ -211,22 +300,35 @@ pub fn placeholder(app: &App, painter: &Painter, area: Rect, slot: usize) {
             "This takes a moment.",
         ),
     };
-    let center = area.center();
-    let width = (area.width() - 32.0).clamp(80.0, 420.0);
-    let title = painter.layout(title, strong(15.0), colors().text, width);
-    let text = painter.layout(
-        text.into(),
-        egui::FontId::proportional(13.0),
-        colors().weak,
-        width,
-    );
-    icon.paint(painter, center - vec2(0.0, 44.0), 30.0, COLORS[slot]);
-    let put = |galley: std::sync::Arc<egui::Galley>, y: f32| {
-        let rect = Align2::CENTER_TOP.anchor_size(pos2(center.x, y), galley.size());
-        let below = rect.max.y;
-        painter.galley(rect.min, galley, colors().text);
-        below
+    // The last picture, faintly, so it is clear what is missing.
+    if let Some(lost) = &feed.lost {
+        let size = app.orientation(slot).size(lost.size());
+        let size = size * crate::picture::fit(size, area.size());
+        let corners = view::corners(Rect::from_center_size(area.center(), size), |p| p);
+        view::draw(painter, lost, corners, app.orientation(slot), 0.25);
+    }
+    // A card over that picture, or just the words on the empty backdrop.
+    const PAD: egui::Vec2 = vec2(24.0, 20.0);
+    const ICON: f32 = 30.0;
+    let width = (area.width() - 24.0 - PAD.x * 2.0).clamp(80.0, 420.0);
+    let centered = |text: String, font, color| {
+        let mut job = LayoutJob::simple(text, font, color, width);
+        job.halign = Align::Center;
+        painter.layout_job(job)
     };
-    let below = put(title, center.y - 14.0);
-    put(text, below + 6.0);
+    let title = centered(title, strong(15.0), colors().text);
+    let text = centered(text.into(), egui::FontId::proportional(13.0), colors().weak);
+    let wide = title.size().x.max(text.size().x);
+    let high = ICON + 14.0 + title.size().y + 6.0 + text.size().y;
+    let card = Rect::from_center_size(area.center(), vec2(wide, high) + PAD * 2.0);
+    if feed.lost.is_some() {
+        painter.rect_filled(card, 9.0, colors().panel);
+    }
+    let middle = card.center().x.round();
+    let mut y = card.min.y + PAD.y;
+    icon.paint(painter, pos2(middle, y + ICON / 2.0), ICON, COLORS[slot]);
+    y += ICON + 14.0;
+    let below = title.size().y + 6.0;
+    painter.galley(pos2(middle, y.round()), title, colors().text);
+    painter.galley(pos2(middle, (y + below).round()), text, colors().text);
 }

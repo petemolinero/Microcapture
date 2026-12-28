@@ -32,6 +32,8 @@ pub struct Feed {
     pub image: Option<Arc<ColorImage>>,
     /// As shown, with the contrast applied.
     pub texture: Option<TextureHandle>,
+    /// The last picture of a microscope that went away.
+    pub lost: Option<TextureHandle>,
     contrast: f32,
     pub modes: Vec<Format>,
     pub frozen: bool,
@@ -121,6 +123,7 @@ impl Feed {
             Some(Ok(frame)) => {
                 self.last_frame = Some(Instant::now());
                 self.error = None;
+                self.lost = None;
                 self.fps = frame.fps;
                 // Frozen before anything arrived: keep the first picture.
                 if !self.frozen || self.image.is_none() {
@@ -141,7 +144,7 @@ impl Feed {
         }
         // Never pass off an old picture as live. A frozen one is kept.
         if !self.frozen && self.error.is_some() {
-            self.texture = None;
+            self.lost = self.texture.take().or(self.lost.take());
             self.image = None;
         }
     }

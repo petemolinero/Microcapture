@@ -274,29 +274,31 @@ pub fn combined(
     })
 }
 
+/// The space between A and B when they are next to each other.
+pub const BETWEEN: f32 = 12.0;
+
 /// A and B next to each other, equally tall. Also returns where B starts.
 pub fn side_by_side(
     (a, a_turn): (&ColorImage, Orientation),
     (b, b_turn): (&ColorImage, Orientation),
 ) -> (ColorImage, usize) {
-    const GAP: f32 = 12.0;
     let (a_size, b_size) = (a_turn.size(a.size), b_turn.size(b.size));
     let height = a_size.y.max(b_size.y);
     let widths = [a_size, b_size].map(|s| (s.x * height / s.y).round());
-    let total = vec2(widths[0] + GAP + widths[1], height);
+    let total = vec2(widths[0] + BETWEEN + widths[1], height);
     let between = plain(colors().panel);
     let image = render(total, |p| {
         let x = p.x * total.x;
         if x < widths[0] {
             sample(a, a_turn.source(pos2(x / widths[0], p.y)))
-        } else if x >= widths[0] + GAP {
-            let x = x - widths[0] - GAP;
+        } else if x >= widths[0] + BETWEEN {
+            let x = x - widths[0] - BETWEEN;
             sample(b, b_turn.source(pos2(x / widths[1], p.y)))
         } else {
             between
         }
     });
-    (image, (widths[0] + GAP) as usize)
+    (image, (widths[0] + BETWEEN) as usize)
 }
 
 /// A small copy for a preview, at most `longest` pixels on a side.
@@ -332,10 +334,11 @@ pub fn folder() -> PathBuf {
         .join("Microcapture")
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 pub fn date() -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let t = unsafe { GetLocalTime() };
     let month = MONTHS[(t.wMonth as usize).clamp(1, 12) - 1];
     format!(
@@ -345,16 +348,44 @@ pub fn date() -> String {
 }
 
 /// A date-stamped file name that Windows accepts, whatever the scope is called.
-pub fn file_name(label: &str) -> String {
+/// Each part is kept short on its own, so the last one is never lost.
+pub fn file_name(parts: &[String]) -> String {
     let t = unsafe { GetLocalTime() };
-    let label: String = label
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .take(80)
-        .collect();
+    let tidy = |part: &String| {
+        let plain = |c: char| if c.is_alphanumeric() { c } else { '-' };
+        let part: String = part.chars().map(plain).take(40).collect();
+        part.trim_matches('-').to_owned()
+    };
+    let label = parts.iter().map(tidy).collect::<Vec<_>>().join("_");
     format!(
         "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{:03}_{label}.png",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+/// What to call a picture from disk. The ones saved here say more than their
+/// file name, which starts with the time down to the millisecond.
+pub fn title(stem: &str) -> String {
+    let parts: Vec<&str> = stem.split('_').collect();
+    let [date, time, about @ ..] = &parts[..] else {
+        return stem.into();
+    };
+    let numbers =
+        |text: &str| -> Option<Vec<usize>> { text.split('-').map(|n| n.parse().ok()).collect() };
+    let (Some(date), Some(time)) = (numbers(date), numbers(time)) else {
+        return stem.into();
+    };
+    let (&[_, month, day], &[hour, minute, ..], [_, ..]) = (&date[..], &time[..], about) else {
+        return stem.into();
+    };
+    let about = match about {
+        ["A" | "B", name] => name.to_string(),
+        _ => about.join(" "),
+    };
+    let month = MONTHS[month.clamp(1, 12) - 1];
+    format!(
+        "{} · {day} {month}, {hour:02}:{minute:02}",
+        about.replace('-', " ")
     )
 }
 
@@ -379,6 +410,18 @@ pub fn save(image: &ColorImage, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_pictures_get_readable_titles() {
+        assert_eq!(
+            title("2026-12-28_16-23-05-123_A_Questioned-note"),
+            "Questioned note · 28 Dec, 16:23"
+        );
+        assert_eq!(title("holiday_photo_3"), "holiday_photo_3");
+        assert_eq!(title("note"), "note");
+        let name = file_name(&["Compare".into(), "a/b?".into(), "x".repeat(99)]);
+        assert!(name.ends_with(&format!("_Compare_a-b_{}.png", "x".repeat(40))));
+    }
 
     fn picture(size: [usize; 2], values: &[u8]) -> ColorImage {
         ColorImage {
@@ -529,7 +572,7 @@ mod tests {
 
     #[test]
     fn saves_a_readable_png() {
-        let path = std::env::temp_dir().join(file_name("test: A/B"));
+        let path = std::env::temp_dir().join(file_name(&["test: A/B".into()]));
         save(&picture([2, 1], &[7, 9]), &path).unwrap();
         let mut reader = png::Decoder::new(std::io::BufReader::new(File::open(&path).unwrap()))
             .read_info()

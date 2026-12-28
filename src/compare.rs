@@ -7,11 +7,14 @@ use eframe::egui::{
 
 use crate::{
     align,
-    app::{Action, App, GAP, GROUP, MARGIN, Mode},
+    app::{Action, App, GAP, GROUP, Mode},
     header,
+    measure::Sheet,
     picture::{Alignment, Mix},
     settings::Reveal,
-    theme::{self, COLORS, HEIGHT, Icon, Tool, badge, colors, hint, segmented, strong},
+    theme::{
+        self, COLORS, HEIGHT, Icon, Tool, badge, colors, hint, hint_at_pointer, segmented, strong,
+    },
     toast,
     view::{self, INSET, WHOLE},
 };
@@ -57,7 +60,9 @@ impl Place {
     fn grips(self) -> ([Pos2; 4], Pos2) {
         let center = self.b_on_screen(pos2(0.5, 0.5));
         // They stay in reach when B is larger than the view.
-        let reach = self.viewport.shrink(20.0);
+        let mut reach = self.viewport.shrink(20.0);
+        // Not under the panel.
+        reach.max.y -= 56.0;
         let inward = |p: Pos2, by: f32| reach.clamp(p + (center - p).normalized() * by);
         let outline = self.b_outline();
         let top = outline[0] + (outline[1] - outline[0]) / 2.0;
@@ -94,7 +99,7 @@ impl App {
         }
         if pressed(Key::B) {
             self.settings.reveal = match self.settings.reveal {
-                Reveal::Blink => Reveal::LeftRight,
+                Reveal::Blink => self.before_blink,
                 _ => Reveal::Blink,
             };
         }
@@ -125,15 +130,32 @@ impl App {
 
     pub fn compare_controls(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = vec2(GAP, 10.0);
-        self.reveal_slider(ui);
         let width = ui.available_width();
         let row = vec2(width, HEIGHT + 2.0);
-        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-            self.reveal_choice(ui, width < 1180.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.align_buttons(ui, width < 1000.0);
+        let left = Layout::left_to_right(Align::Center);
+        if self.short {
+            // One line leaves more room for the picture.
+            ui.allocate_ui_with_layout(row, left, |ui| {
+                self.reveal_choice(ui, true);
+                ui.add_space(GROUP - GAP);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.align_buttons(ui, true);
+                    ui.add_space(GROUP - GAP);
+                    ui.with_layout(left, |ui| self.reveal_slider(ui));
+                });
             });
-        });
+        } else {
+            self.reveal_slider(ui);
+            ui.allocate_ui_with_layout(row, left, |ui| {
+                self.reveal_choice(ui, width < 1180.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.align_buttons(ui, false);
+                });
+            });
+        }
+        if self.settings.reveal != Reveal::Blink {
+            self.before_blink = self.settings.reveal;
+        }
     }
 
     fn reveal_slider(&mut self, ui: &mut Ui) {
@@ -144,12 +166,15 @@ impl App {
                 badge(ui.painter(), rect, slot);
             };
             if self.settings.reveal == Reveal::Blink {
-                mark(ui, 0);
-                mark(ui, 1);
-                ui.add_space(GAP);
+                if !self.short {
+                    mark(ui, 0);
+                    mark(ui, 1);
+                    ui.add_space(GAP);
+                }
                 ui.label(RichText::new("Switch every").color(colors().weak));
                 let blink = &mut self.settings.blink;
-                theme::slider(ui, blink, [0.2, 2.0], false, 220.0);
+                let width = (ui.available_width() - 60.0).clamp(60.0, 220.0);
+                theme::slider(ui, blink, [0.2, 2.0], false, width);
                 *blink = (*blink * 10.0).round() / 10.0;
                 ui.label(format!("{blink:.1} s"));
                 return;
@@ -161,7 +186,7 @@ impl App {
             let width = ui.available_width() - taken;
             let split = &mut self.settings.split;
             let slider = view::split_slider(ui, split, width, [first, last]);
-            hint(
+            hint_at_pointer(
                 slider,
                 if blends {
                     "How much of B is mixed in"
@@ -276,12 +301,18 @@ impl App {
         } else {
             let about = "Align by one color only, such as the ink and not the lines \
                          on the paper. Then click that color in either picture";
-            let tool = Tool::new(Icon::Eyedropper, "Pick color");
+            let tool = match compact {
+                true => Tool::icon(Icon::Eyedropper),
+                false => Tool::new(Icon::Eyedropper, "Pick color"),
+            };
             if ui.add(tool.selected(picking).hint(about, "C")).clicked() {
                 self.toggle_mode(Mode::PickColor);
             }
         }
-        let tool = Tool::new(Icon::Hand, "Adjust by hand");
+        let tool = match compact {
+            true => Tool::icon(Icon::Hand),
+            false => Tool::new(Icon::Hand, "Adjust by hand"),
+        };
         let adjusting = self.mode == Mode::Adjust;
         let tool = tool
             .selected(adjusting)
@@ -293,39 +324,41 @@ impl App {
 
     pub fn adjust_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            // Each label next to its own value, which keeps its width.
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let field = |ui: &mut Ui, text: &str, value: &mut f32, unit: &str, digits: usize| {
+                ui.label(RichText::new(text).color(colors().weak));
+                let limit = match text {
+                    "Size" => 5.0..=2000.0,
+                    "Turn" => -180.0..=180.0,
+                    _ => -200.0..=200.0,
+                };
+                let drag = DragValue::new(value)
+                    .speed(if text == "Size" { 0.1 } else { 0.05 })
+                    .range(limit)
+                    .custom_formatter(|v, _| format!("{v:.digits$}").replace('-', "−"))
+                    .suffix(unit);
+                let changed = ui.add_sized([76.0, HEIGHT], drag).changed();
+                ui.add_space(GROUP - 6.0);
+                changed
+            };
             let alignment = &mut self.settings.alignment;
-            let label =
-                |ui: &mut Ui, text: &str| ui.label(RichText::new(text).color(colors().weak));
             for (value, text) in alignment.offset.iter_mut().zip(["Across", "Down"]) {
                 let mut percent = *value * 100.0;
-                label(ui, text);
-                let drag = DragValue::new(&mut percent).speed(0.05).suffix("%");
-                if ui.add(drag.range(-200.0..=200.0).max_decimals(2)).changed() {
+                if field(ui, text, &mut percent, "%", 2) {
                     *value = percent / 100.0;
                 }
             }
             let mut percent = alignment.scale * 100.0;
-            label(ui, "Size");
-            let drag = DragValue::new(&mut percent).speed(0.1).suffix("%");
-            if ui.add(drag.range(5.0..=2000.0).max_decimals(1)).changed() {
+            if field(ui, "Size", &mut percent, "%", 1) {
                 alignment.scale = percent / 100.0;
             }
-            label(ui, "Turn");
-            ui.add(
-                DragValue::new(&mut alignment.degrees)
-                    .speed(0.05)
-                    .range(-180.0..=180.0)
-                    .max_decimals(2)
-                    .suffix("°"),
-            );
-            ui.add_space(GAP);
-            let moved = self.is_aligned();
+            field(ui, "Turn", &mut alignment.degrees, "°", 2);
             let reset = Tool::text("Reset").hint("Center B on A again", "");
-            if ui.add_enabled(moved, reset).clicked() {
+            if ui.add_enabled(self.is_aligned(), reset).clicked() {
                 self.glide_to(Alignment::default());
             }
-            if ui.add(Tool::text("Done").primary().hint("", "")).clicked() {
+            if ui.add(Tool::text("Done").primary()).clicked() {
                 self.set_mode(Mode::Look);
             }
         });
@@ -368,21 +401,17 @@ impl App {
     pub fn compare(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.spacing_mut().item_spacing.y = GAP;
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0 * GROUP;
+            ui.spacing_mut().item_spacing.x = GROUP;
             ui.columns(2, |columns| {
                 for (slot, ui) in columns.iter_mut().enumerate() {
                     header::show(self, ui, slot, actions);
                 }
             });
         });
-        let (viewport, response, painter) = view::viewport(ui, None);
+        let (viewport, response, painter) = view::viewport(ui);
         let both = self.feeds.iter().all(|f| f.texture.is_some());
         let picking = self.mode == Mode::PickColor;
-        let reveal = match self.settings.reveal {
-            Reveal::Blend if picking => Reveal::LeftRight,
-            Reveal::Blink if picking || !both => Reveal::LeftRight,
-            reveal => reveal,
-        };
+        let reveal = self.reveal();
         let (a, b) = self.sizes();
         let slides = matches!(reveal, Reveal::LeftRight | Reveal::TopBottom);
         let pans = self.mode == Mode::Look && !slides;
@@ -393,6 +422,7 @@ impl App {
         let canvas = self.compare_zoom.canvas(viewport, a);
         // The slider spans what is visible, so it stays in reach when zoomed.
         let visible = canvas.intersect(viewport);
+        (self.viewport, self.covered) = (viewport, visible);
         let mut place = Place {
             viewport,
             canvas,
@@ -408,6 +438,10 @@ impl App {
             self.slide(&response, visible, reveal);
         }
         let split = self.settings.split;
+        let split = match self.sweeping(ui.ctx(), slides) {
+            Some(sweep) => (split + sweep).clamp(0.02, 0.98),
+            None => split,
+        };
         let line = visible.lerp_inside(vec2(split, split));
         let on_canvas = (line - canvas.min) / canvas.size();
         self.mix = match reveal {
@@ -436,6 +470,18 @@ impl App {
             0.0
         };
         let blends = reveal == Reveal::Blend && only.is_none();
+        // What A does not cover is worth seeing while looking at B alone.
+        let around = match only {
+            Some(1) if reveal != Reveal::Blink => 1.0,
+            _ if adjusts => 0.4,
+            _ => 0.0,
+        };
+        if around > 0.0
+            && let Some(texture) = &self.feeds[1].texture
+        {
+            let corners = view::corners(canvas, |p| place.alignment.place(p, b, a));
+            view::draw(&painter, texture, corners, self.orientation(1), around);
+        }
         self.draw_pictures(&painter, place, visible, areas, onion, blends);
         let picked = response
             .hover_pos()
@@ -457,20 +503,50 @@ impl App {
         if only.is_none() && slides {
             view::divider(&painter, visible, line, reveal, self.order());
         }
-        self.labels(&painter, visible, reveal, only, areas);
+        // Clear of the handles in the corners of B.
+        let inside = if adjusts {
+            visible.shrink(20.0)
+        } else {
+            visible
+        };
+        self.labels(&painter, inside, reveal, only, areas, place);
 
         if self.search.is_some() {
-            self.show_search(ui.ctx(), &painter, viewport, visible);
+            self.show_sweep(ui.ctx(), &painter, visible);
         }
         if adjusts {
             show_grips(&painter, place, &response);
         } else {
             self.show_pulse(ui.ctx(), &painter, place);
         }
-        if self.feeds[0].texture.is_some() {
-            self.scale_bar(&painter, viewport, Align2::RIGHT_BOTTOM, 0, canvas);
-            self.measure(&painter, &response, 0, canvas);
+        let mm = match only {
+            Some(1) => self.mm_on_a(1).or(self.mm_on_a(0)),
+            _ => self.mm_on_a(0).or(self.mm_on_a(1)),
+        };
+        let mm = mm.map(|mm| mm * a.x / canvas.width());
+        if !adjusts {
+            self.scale_bar(&painter, visible, Align2::RIGHT_BOTTOM, mm);
         }
+        let mut sheets = [0, 1].map(|slot| (slot, areas[self.order()[slot]]));
+        if blends && split > 0.5 {
+            sheets.reverse();
+        }
+        let on_a = |p: Pos2| canvas.min + p.to_vec2() * canvas.size();
+        let on_b = |p: Pos2| place.b_on_screen(p);
+        let from_a = |p: Pos2| place.on_a(p);
+        let from_b = |p: Pos2| place.alignment.unplace(place.on_a(p), b, a);
+        let sheets = sheets.map(|(slot, area)| Sheet {
+            slot,
+            area: if self.feeds[slot].texture.is_some() {
+                area
+            } else {
+                Rect::NOTHING
+            },
+            orientation: self.orientation(slot),
+            place: if slot == 0 { &on_a } else { &on_b },
+            unplace: if slot == 0 { &from_a } else { &from_b },
+        });
+        self.measure(&painter, &response, &sheets);
         if let (Some((slot, color)), Some(pointer)) = (picked, response.hover_pos()) {
             self.loupe(&painter, place, slot, pointer, color);
             if response.clicked() {
@@ -484,12 +560,16 @@ impl App {
         {
             ui.ctx().request_repaint();
         }
-        if self.is_aligned() && !adjusts && self.search.is_none() {
-            self.alignment_chip(ui, viewport);
+        if self.is_aligned() && self.mode == Mode::Look && self.search.is_none() {
+            self.alignment_chip(ui, visible, reveal);
+        }
+        let mut at = viewport.center_top() + vec2(0.0, INSET);
+        if picking {
+            let text = "Click the color to align by   ·   Esc to cancel";
+            at.y = view::pill(&painter, at, Align2::CENTER_TOP, text).max.y + GAP;
         }
         if self.compare_zoom.factor > 1.01 {
             let text = format!("{:.1}×", self.compare_zoom.factor);
-            let at = viewport.center_top() + vec2(0.0, INSET);
             view::pill(&painter, at, Align2::CENTER_TOP, &text);
         }
         let grip = self.grip.or(response.hover_pos().map(|p| place.grip_at(p)));
@@ -505,6 +585,21 @@ impl App {
             _ if self.compare_zoom.factor > 1.01 => CursorIcon::Grab,
             _ => CursorIcon::Default,
         });
+    }
+
+    /// After a match, the divider passes over it once. Returns how far it is
+    /// from its place.
+    fn sweeping(&mut self, ctx: &Context, slides: bool) -> Option<f32> {
+        let t = (self.sweep?.elapsed().as_secs_f32() - 0.6) / 1.1;
+        let touched = ctx.input(|i| {
+            i.pointer.any_down() || i.smooth_scroll_delta != Vec2::ZERO || !i.keys_down.is_empty()
+        });
+        if t >= 1.0 || touched || !slides || self.onion() > 0.0 {
+            self.sweep = None;
+            return None;
+        }
+        ctx.request_repaint();
+        Some(0.32 * (theme::ease(t) * std::f32::consts::TAU).sin())
     }
 
     fn slide(&mut self, response: &Response, visible: Rect, reveal: Reveal) {
@@ -619,6 +714,7 @@ impl App {
         reveal: Reveal,
         only: Option<usize>,
         areas: [Rect; 2],
+        place: Place,
     ) {
         if let Some(slot) = only {
             view::tag(painter, visible, Align2::LEFT_TOP, slot, &self.name(slot));
@@ -629,30 +725,39 @@ impl App {
             _ => Align2::RIGHT_TOP,
         };
         let [first, last] = self.order();
+        // Where only one picture shows, the letter is on that picture.
+        let alone = reveal != Reveal::Blend && self.onion() == 0.0;
         let letter = |area: Rect, corner, slot| {
-            view::letter(&painter.with_clip_rect(area), visible, corner, slot);
+            let missing = |p: Pos2| {
+                let on_b = place.alignment.unplace(place.on_a(p), place.b, place.a);
+                alone && slot == 1 && !WHOLE.contains(on_b)
+            };
+            let painter = painter.with_clip_rect(area);
+            view::letter(&painter, visible, corner, slot, missing);
         };
         letter(areas[0], Align2::LEFT_TOP, first);
         letter(areas[1], end, last);
     }
 
     /// Says how B sits on A, and clears it.
-    fn alignment_chip(&mut self, ui: &mut Ui, viewport: Rect) {
+    fn alignment_chip(&mut self, ui: &mut Ui, visible: Rect, reveal: Reveal) {
         let alignment = self.settings.alignment;
-        let text = format!(
-            "B on A   {:.1}%   {}",
-            alignment.scale * 100.0,
-            view::degrees(alignment.degrees)
-        );
+        let mut text = "B moved".to_owned();
+        if (alignment.scale - 1.0).abs() >= 0.0005 {
+            text += &format!("   {:.1}%", alignment.scale * 100.0);
+        }
+        if alignment.degrees.abs() >= 0.05 {
+            text += &format!("   {}", view::degrees(alignment.degrees));
+        }
         let font = egui::FontId::proportional(13.0);
         let galley = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
         let size = vec2(galley.size().x + 44.0, 28.0);
-        let rect = Align2::LEFT_BOTTOM.align_size_within_rect(size, viewport.shrink(INSET));
-        // In a small window, a message goes first.
-        if self.toasts.covers(rect) {
-            return;
+        let mut rect = Align2::LEFT_BOTTOM.align_size_within_rect(size, visible.shrink(INSET));
+        if reveal == Reveal::TopBottom {
+            // Next to B's letter.
+            rect = rect.translate(vec2(38.0, 0.0));
         }
-        let painter = ui.painter_at(viewport);
+        let painter = ui.painter_at(visible);
         painter.rect_filled(rect, 6.0, Color32::from_black_alpha(175));
         let at = pos2(rect.min.x + 10.0, rect.center().y - galley.size().y / 2.0);
         painter.galley(at, galley, Color32::WHITE);
@@ -671,12 +776,11 @@ impl App {
         }
     }
 
-    fn show_search(&mut self, ctx: &Context, painter: &Painter, viewport: Rect, visible: Rect) {
+    /// A soft band of light passes over the pictures during a search.
+    fn show_sweep(&self, ctx: &Context, painter: &Painter, visible: Rect) {
         let Some(search) = &self.search else { return };
         let seconds = search.since.elapsed().as_secs_f32();
-        let done = search.progress.done().clamp(0.0, 1.0);
         ctx.request_repaint();
-        // A soft band of light passes over the pictures.
         let x = egui::lerp(visible.x_range(), (seconds / 2.2).fract() * 1.3 - 0.15);
         let wide = visible.width() * 0.12;
         let mut band = Mesh::default();
@@ -691,36 +795,30 @@ impl App {
             }
         }
         painter.with_clip_rect(visible).add(Shape::mesh(band));
+    }
+
+    pub fn search_panel(&mut self, ui: &mut Ui) {
+        let Some(search) = &self.search else { return };
+        let done = search.progress.done().clamp(0.0, 1.0);
+        ui.ctx().request_repaint_after_secs(0.05);
         let text = match done {
             d if d < 0.15 => "Reading both pictures",
             d if d < 0.85 => "Looking for matching detail",
             _ => "Fitting them together",
         };
-        let cancel = egui::Area::new("search".into())
-            .order(egui::Order::Middle)
-            .pivot(Align2::CENTER_BOTTOM)
-            .fixed_pos(viewport.center_bottom() - vec2(0.0, MARGIN))
-            .show(ctx, |ui| {
-                let row = |ui: &mut Ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                    ring(ui.painter(), rect.center(), 9.0, done);
-                    let (rect, _) = ui.allocate_exact_size(vec2(190.0, HEIGHT), Sense::hover());
-                    ui.painter().text(
-                        rect.left_center(),
-                        Align2::LEFT_CENTER,
-                        text,
-                        strong(14.0),
-                        theme::colors().text,
-                    );
-                    ui.add(Tool::text("Cancel").hint("Leave B where it is", "Esc"))
-                        .clicked()
-                };
-                theme::floating()
-                    .show(ui, |ui| ui.horizontal(row).inner)
-                    .inner
-            });
-        if cancel.inner {
+        let row = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+            ring(ui.painter(), rect.center(), 8.5, done);
+            let (rect, _) = ui.allocate_exact_size(vec2(190.0, HEIGHT), Sense::hover());
+            let (font, color) = (strong(14.0), colors().bold);
+            let at = rect.left_center();
+            ui.painter()
+                .text(at, Align2::LEFT_CENTER, text, font, color);
+            ui.add(Tool::text("Cancel").hint("Leave B where it is", "Esc"))
+                .clicked()
+        };
+        if ui.horizontal(row).inner {
             self.cancel_search();
         }
     }

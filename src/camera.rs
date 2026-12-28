@@ -24,13 +24,6 @@ impl Device {
     pub fn is_microscope(&self) -> bool {
         self.name.to_lowercase().contains("microscope")
     }
-
-    pub fn label(&self) -> String {
-        match &self.port {
-            Some(port) => format!("{} (USB port {port})", self.name),
-            None => self.name.clone(),
-        }
-    }
 }
 
 // A UVC camera without a serial number gets a different Windows device

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     camera::Device,
-    picture::{Alignment, Orientation},
+    picture::{Alignment, Orientation, title},
 };
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -150,7 +150,7 @@ pub fn is_file(link: &str) -> bool {
 pub fn file_device(path: &std::path::Path) -> Device {
     let name = path.file_stem().unwrap_or(path.as_os_str());
     Device {
-        name: name.to_string_lossy().into_owned(),
+        name: title(&name.to_string_lossy()),
         link: format!("{FILE}{}", path.display()),
         port: None,
     }

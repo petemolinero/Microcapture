@@ -114,19 +114,17 @@ impl Zoom {
     }
 }
 
-/// The area of a picture, with a line in its color along the top.
-pub fn viewport(ui: &mut Ui, slot: Option<usize>) -> (Rect, Response, Painter) {
+pub fn viewport(ui: &mut Ui) -> (Rect, Response, Painter) {
     let (outer, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 0.0, colors().backdrop);
-    if let Some(slot) = slot {
-        painter.hline(
-            outer.x_range(),
-            outer.min.y + 1.0,
-            Stroke::new(2.0_f32, COLORS[slot]),
-        );
-    }
     (outer, response, painter)
+}
+
+/// A line in the microscope's color along the top.
+pub fn edge(painter: &Painter, area: Rect, slot: usize) {
+    let stroke = Stroke::new(2.0_f32, COLORS[slot]);
+    painter.hline(area.x_range(), area.min.y + 1.0, stroke);
 }
 
 pub fn corners(canvas: Rect, place: impl Fn(Pos2) -> Pos2) -> [(Pos2, Pos2); 4] {
@@ -162,11 +160,40 @@ pub fn draw(
     painter.add(mesh);
 }
 
-/// Only the letter, in a corner of its picture.
-pub fn letter(painter: &Painter, area: Rect, corner: Align2, slot: usize) {
-    let rect = corner.align_size_within_rect(vec2(28.0, 28.0), area.shrink(INSET));
+/// Only the letter, in a corner of its picture. Moves along the edge if the
+/// picture is `missing` there.
+pub fn letter(
+    painter: &Painter,
+    area: Rect,
+    corner: Align2,
+    slot: usize,
+    missing: impl Fn(Pos2) -> bool,
+) {
+    let size = vec2(28.0, 28.0);
+    let inner = area.shrink(INSET);
+    let start = corner.align_size_within_rect(size, inner);
+    let inward = -corner.to_sign();
+    let clip = painter.clip_rect();
+    let fits = |rect: &Rect| {
+        clip.contains_rect(*rect) && !view_corners(rect.expand(4.0)).into_iter().any(&missing)
+    };
+    let steps = |length: f32, by: usize| (0..length.max(1.0) as usize).step_by(by);
+    let rect = steps(inner.height() - size.y, 12)
+        .flat_map(|y| steps(inner.width() - size.x, 3).map(move |x| vec2(x as f32, y as f32)))
+        .map(|by| start.translate(by * inward))
+        .find(fits)
+        .unwrap_or(start);
     painter.rect_filled(rect.expand(2.0), 7.0, Color32::from_black_alpha(110));
     badge(painter, rect, slot);
+}
+
+fn view_corners(rect: Rect) -> [Pos2; 4] {
+    [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ]
 }
 
 /// The microscope's letter and name in a corner of its picture.
@@ -235,12 +262,12 @@ pub fn split_slider(ui: &mut Ui, value: &mut f32, width: f32, order: [usize; 2])
 }
 
 /// A measured line with its length.
-pub fn ruler(painter: &Painter, [from, to]: [Pos2; 2], text: &str) {
+pub fn ruler(painter: &Painter, [from, to]: [Pos2; 2], text: &str, slot: usize) {
     let along = (to - from).normalized();
     let tick = along.rot90() * 7.0;
     for stroke in [
-        Stroke::new(4.0_f32, Color32::from_black_alpha(120)),
-        Stroke::new(1.5_f32, Color32::WHITE),
+        Stroke::new(4.5_f32, Color32::from_black_alpha(150)),
+        Stroke::new(2.0_f32, COLORS[slot]),
     ] {
         painter.line_segment([from, to], stroke);
         for end in [from, to] {

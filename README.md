@@ -66,12 +66,13 @@ turns, and the arrow keys nudge by a pixel, or ten with `Shift`.
 **Measure** shows how long something is after dragging across it. The microscopes
 do not report their magnification, so lengths are in pixels at first. Measure
 something you know, such as a millimeter on a ruler, enter its real length and
-choose **Set scale**. Lengths are then real and a scale bar appears. Set it again
+choose **Set scale**. Lengths are then real and a scale bar appears, also in saved
+pictures. **Use for both** gives the other microscope the same scale. Set it again
 after changing the magnification.
 
 **A saved picture** in a microscope's `···` menu shows a picture from disk in its
 place, to compare with an earlier one. Dropping a picture on the window shows it
-as B.
+as B. The play button above it goes back to the microscope.
 
 **Contrast** applies to both microscopes in both tabs, and to saved pictures.
 Click its symbol to go back to 100%, which leaves pictures as the camera sent
