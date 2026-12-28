@@ -1,0 +1,23 @@
+[package]
+name = "microcapture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A dual USB microscope viewer for Windows"
+
+[dependencies]
+anyhow = "1"
+dirs = "6"
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+png = "0.18"
+windows = { version = "0.61", features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
+winreg = "0.55"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
