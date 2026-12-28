@@ -234,7 +234,11 @@ impl App {
                 if let Some(image) = self.feeds[slot].image.clone() {
                     let orientation = self.orientation(slot);
                     let label = format!("{}_{}", LETTERS[slot], self.name(slot));
-                    self.save(label, ctx, move || picture::oriented(&image, orientation));
+                    let contrast = self.settings.contrast;
+                    self.save(label, ctx, move || {
+                        let image = picture::with_contrast(&image, contrast);
+                        picture::oriented(&image, orientation)
+                    });
                 }
             }
         }
@@ -309,9 +313,20 @@ impl App {
     /// How much of the hidden microscope shows through the split.
     fn onion(&self) -> f32 {
         if self.settings.onion && self.settings.reveal != Reveal::Blend {
-            self.settings.onion_strength.clamp(0.0, 0.5)
+            self.settings.onion_strength.clamp(0.0, 1.0)
         } else {
             0.0
+        }
+    }
+
+    /// Which microscope is the more visible one before and after the divider.
+    /// A strong onion skin shows mostly the picture from the other side.
+    fn order(&self) -> [usize; 2] {
+        let both = self.feeds.iter().all(|f| f.texture.is_some());
+        if both && self.onion() > 0.5 {
+            [1, 0]
+        } else {
+            [0, 1]
         }
     }
 
@@ -320,7 +335,9 @@ impl App {
             let (a_turn, b_turn) = (self.orientation(0), self.orientation(1));
             let (alignment, mix, onion) = (self.settings.alignment, self.mix, self.onion());
             let label = format!("Compare_{}_{}", self.name(0), self.name(1));
+            let contrast = self.settings.contrast;
             self.save(label, ctx, move || {
+                let [a, b] = [a, b].map(|image| picture::with_contrast(&image, contrast));
                 picture::combined((&a, a_turn), (&b, b_turn), alignment, mix, onion)
             });
         }
@@ -375,7 +392,7 @@ impl App {
             None => {}
         }
         for feed in &mut self.feeds {
-            feed.update(ctx);
+            feed.update(ctx, self.settings.contrast);
         }
         self.finish_auto_align();
         while let Ok(result) = self.results.1.try_recv() {
@@ -452,6 +469,20 @@ impl App {
                 if ui.add(button.min_size(vec2(120.0, 34.0))).clicked() {
                     self.settings.tab = tab;
                 }
+            }
+            ui.add_space(8.0);
+            let reset = Button::new("Contrast").frame(false);
+            if ui.add(reset).on_hover_text("Click to reset").clicked() {
+                self.settings.contrast = 1.0;
+            }
+            ui.spacing_mut().slider_width = (ui.available_width() - 520.0).clamp(70.0, 160.0);
+            let mut percent = self.settings.contrast * 100.0;
+            let slider = Slider::new(&mut percent, 25.0..=400.0)
+                .logarithmic(true)
+                .fixed_decimals(0)
+                .suffix("%");
+            if ui.add(slider).changed() {
+                self.settings.contrast = percent / 100.0;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Open pictures").clicked() {
@@ -671,11 +702,12 @@ impl App {
     fn compare_controls(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            badge(ui.painter(), rect, 0);
+            let [first, last] = self.order();
+            badge(ui.painter(), rect, first);
             ui.spacing_mut().slider_width = ui.available_width() - 36.0;
             ui.add(Slider::new(&mut self.settings.split, 0.0..=1.0).show_value(false));
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            badge(ui.painter(), rect, 1);
+            badge(ui.painter(), rect, last);
         });
         // Wraps in a narrow window once the alignment controls are open.
         ui.horizontal_wrapped(|ui| {
@@ -696,13 +728,17 @@ impl App {
                     .on_hover_text("Show the hidden microscope faintly through the other (O)")
                     .on_disabled_hover_text("Blend already shows both microscopes");
             });
-            if self.onion() > 0.0 {
+            if self.settings.onion && self.settings.reveal != Reveal::Blend {
                 ui.spacing_mut().slider_width = 110.0;
                 let mut percent = self.settings.onion_strength * 100.0;
-                let slider = Slider::new(&mut percent, 5.0..=50.0)
+                let slider = Slider::new(&mut percent, 0.0..=100.0)
                     .fixed_decimals(0)
                     .suffix("%");
-                if ui.add(slider).changed() {
+                let slider = ui.add(slider).on_hover_text(
+                    "How strongly the hidden microscope shows. 50% is an even mix; \
+                     beyond that it is the stronger one",
+                );
+                if slider.changed() {
                     self.settings.onion_strength = percent / 100.0;
                 }
             }
@@ -876,11 +912,12 @@ impl App {
             let painter = painter.with_clip_rect(area);
             tag(&painter, viewport, corner, slot, &names[slot]);
         };
-        label(a_side, Align2::LEFT_TOP, 0);
-        label(b_side, b_corner, 1);
+        let [first, last] = self.order();
+        label(a_side, Align2::LEFT_TOP, first);
+        label(b_side, b_corner, last);
 
         if !blending {
-            divider(&painter, visible, line, reveal);
+            divider(&painter, visible, line, reveal, self.order());
         }
         response.on_hover_cursor(match reveal {
             _ if self.aligning => CursorIcon::Move,
@@ -981,7 +1018,7 @@ fn tag(painter: &Painter, area: Rect, corner: Align2, slot: usize, name: &str) {
     painter.galley(pos2(letter.max.x + 8.0, y), galley, Color32::WHITE);
 }
 
-fn divider(painter: &Painter, visible: Rect, at: Pos2, reveal: Reveal) {
+fn divider(painter: &Painter, visible: Rect, at: Pos2, reveal: Reveal, order: [usize; 2]) {
     let along_x = reveal == Reveal::LeftRight;
     let shadow = Stroke::new(5.0_f32, Color32::from_black_alpha(110));
     let line = Stroke::new(2.0_f32, Color32::WHITE);
@@ -1003,7 +1040,7 @@ fn divider(painter: &Painter, visible: Rect, at: Pos2, reveal: Reveal) {
         Color32::WHITE,
         Stroke::new(1.0_f32, Color32::from_black_alpha(110)),
     );
-    for (slot, side) in [-1.0, 1.0].into_iter().enumerate() {
+    for (slot, side) in order.into_iter().zip([-1.0, 1.0]) {
         let tip = center + axis * side * 12.0;
         let base = center + axis * side * 5.0;
         let half = axis.rot90() * 5.0;

@@ -44,8 +44,10 @@ pub struct Settings {
     pub split: f32,
     /// Whether the hidden microscope shows faintly through a split.
     pub onion: bool,
-    /// How strongly it shows, up to an even mix at 0.5.
+    /// How strongly it shows: 0.5 is an even mix, and 1 hides the other.
     pub onion_strength: f32,
+    /// Applied to both pictures; 1 leaves them as they are.
+    pub contrast: f32,
     pub alignment: Alignment,
 }
 
@@ -59,6 +61,7 @@ impl Default for Settings {
             split: 0.5,
             onion: false,
             onion_strength: 0.3,
+            contrast: 1.0,
             alignment: Alignment::default(),
         }
     }
@@ -174,5 +177,6 @@ mod tests {
         // Files written before onion skinning keep their other choices.
         let old = serde_json::from_str::<Settings>(r#"{"split":0.25}"#).unwrap();
         assert!(old.split == 0.25 && !old.onion && old.onion_strength == 0.3);
+        assert!(old.contrast == 1.0);
     }
 }

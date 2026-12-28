@@ -5,7 +5,9 @@ A Windows viewer for two USB microscopes.
 - **Live feeds** shows both microscopes side by side.
 - **Compare** overlays them. Drag the divider, or the slider below, to reveal
   one or the other. It can also split top to bottom, or blend the two.
-  **Onion skin** lets the hidden microscope show faintly through the split.
+  **Onion skin** lets the hidden microscope show through the split, from 0% to
+  100%. At 50% both are equally visible. Beyond that the hidden one is stronger,
+  and the A and B labels change sides to match.
 
 Each microscope has a letter, a color and a name you can edit. The microscopes
 report identical names to Windows, so the USB port tells them apart. Settings
@@ -35,6 +37,10 @@ Lining up is not proof that two samples are the same.
 
 **Align B** moves, resizes and turns B so it lines up with A. While it is on,
 dragging and the arrow keys move B instead of the divider.
+
+**Contrast** applies to both microscopes in both tabs, and to saved pictures.
+Click the word to go back to 100%, which leaves pictures as the camera sent
+them. It has no effect on auto-align.
 
 Pictures are saved as PNG files in `Pictures\Microcapture` at the camera's full
 resolution, without the on-screen zoom. Settings are kept in

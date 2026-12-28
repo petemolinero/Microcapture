@@ -141,6 +141,30 @@ fn render(size: Vec2, mut color: impl FnMut(Pos2) -> [f32; 3]) -> ColorImage {
     }
 }
 
+/// Stretches or flattens each color around its average, which keeps the
+/// overall brightness and tint of the picture.
+pub fn with_contrast(image: &ColorImage, contrast: f32) -> ColorImage {
+    let mut sums = [0u64; 3];
+    for p in &image.pixels {
+        for (sum, v) in sums.iter_mut().zip([p.r(), p.g(), p.b()]) {
+            *sum += v as u64;
+        }
+    }
+    let count = image.pixels.len().max(1) as f32;
+    let [r, g, b] = sums.map(|sum| {
+        let mean = sum as f32 / count;
+        std::array::from_fn::<u8, 256, _>(|v| (mean + (v as f32 - mean) * contrast).round() as u8)
+    });
+    let adjust = |p: &Color32| {
+        let [pr, pg, pb] = [p.r(), p.g(), p.b()].map(usize::from);
+        Color32::from_rgb(r[pr], g[pg], b[pb])
+    };
+    ColorImage {
+        size: image.size,
+        pixels: image.pixels.iter().map(adjust).collect(),
+    }
+}
+
 pub fn oriented(image: &ColorImage, orientation: Orientation) -> ColorImage {
     render(orientation.size(image.size), |p| {
         sample(image, orientation.source(p))
@@ -275,6 +299,15 @@ mod tests {
     }
 
     #[test]
+    fn contrast_spreads_around_the_average() {
+        let image = picture([4, 1], &[90, 110, 100, 100]);
+        assert_eq!(values(&with_contrast(&image, 1.0)), values(&image));
+        assert_eq!(values(&with_contrast(&image, 3.0)), [70, 130, 100, 100]);
+        assert_eq!(values(&with_contrast(&image, 0.5)), [95, 105, 100, 100]);
+        assert_eq!(values(&with_contrast(&image, 50.0)), [0, 255, 100, 100]);
+    }
+
+    #[test]
     fn onion_skin_shows_the_hidden_picture_faintly() {
         let (a, b) = (picture([4, 1], &[100; 4]), picture([4, 1], &[200; 4]));
         let up = Orientation::default();
@@ -284,6 +317,8 @@ mod tests {
         let half = Mix::LeftRight(0.5);
         assert_eq!(mix(centered, half, 0.2), [120, 120, 180, 180]);
         assert_eq!(mix(centered, half, 0.5), [150; 4]);
+        assert_eq!(mix(centered, half, 0.0), [100, 100, 200, 200]);
+        assert_eq!(mix(centered, half, 1.0), [200, 200, 100, 100]);
         // Beyond B's edge an onion skin shows A, where a plain split is empty.
         let moved = Alignment {
             offset: [-0.25, 0.0],

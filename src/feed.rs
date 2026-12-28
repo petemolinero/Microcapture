@@ -7,7 +7,10 @@ use std::{
 
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 
-use crate::camera::{self, Device, Format};
+use crate::{
+    camera::{self, Device, Format},
+    picture,
+};
 
 const STALLED: Duration = Duration::from_secs(5);
 
@@ -25,8 +28,11 @@ struct Inbox {
 #[derive(Default)]
 pub struct Feed {
     pub device: Option<Device>,
+    /// As the camera sent it.
     pub image: Option<Arc<ColorImage>>,
+    /// As shown, with the contrast applied.
     pub texture: Option<TextureHandle>,
+    contrast: f32,
     pub modes: Vec<Format>,
     pub frozen: bool,
     pub fps: f32,
@@ -91,7 +97,7 @@ impl Feed {
         }));
     }
 
-    pub fn update(&mut self, ctx: &Context) {
+    pub fn update(&mut self, ctx: &Context, contrast: f32) {
         let (frame, modes) = {
             let mut inbox = self.inbox.lock().unwrap();
             (inbox.frame.take(), inbox.modes.take())
@@ -105,17 +111,8 @@ impl Feed {
                 self.error = None;
                 self.fps = frame.fps;
                 if !self.frozen {
-                    let image = Arc::new(frame.image);
-                    if let Some(texture) = &mut self.texture {
-                        texture.set(image.clone(), TextureOptions::LINEAR);
-                    } else {
-                        self.texture = Some(ctx.load_texture(
-                            "microscope",
-                            image.clone(),
-                            TextureOptions::LINEAR,
-                        ));
-                    }
-                    self.image = Some(image);
+                    self.image = Some(Arc::new(frame.image));
+                    self.show(ctx, contrast);
                 }
             }
             Some(Err(e)) => self.error = Some(e),
@@ -125,10 +122,29 @@ impl Feed {
             }
             None => {}
         }
+        // A frozen or slow picture still follows the slider.
+        if self.contrast != contrast {
+            self.show(ctx, contrast);
+        }
         // Never pass off an old picture as live. A frozen one is kept.
         if !self.frozen && self.error.is_some() {
             self.texture = None;
             self.image = None;
+        }
+    }
+
+    fn show(&mut self, ctx: &Context, contrast: f32) {
+        self.contrast = contrast;
+        let Some(image) = &self.image else { return };
+        let image = if contrast == 1.0 {
+            image.clone()
+        } else {
+            Arc::new(picture::with_contrast(image, contrast))
+        };
+        if let Some(texture) = &mut self.texture {
+            texture.set(image, TextureOptions::LINEAR);
+        } else {
+            self.texture = Some(ctx.load_texture("microscope", image, TextureOptions::LINEAR));
         }
     }
 }
