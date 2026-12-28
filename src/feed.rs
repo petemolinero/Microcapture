@@ -133,8 +133,10 @@ impl Feed {
     }
 }
 
+type DeviceList = Result<Vec<Device>, String>;
+
 /// Watches for cameras being plugged in or removed.
-pub struct Watcher(Arc<Mutex<Option<Result<Vec<Device>, String>>>>);
+pub struct Watcher(Arc<Mutex<Option<DeviceList>>>);
 
 impl Watcher {
     pub fn start(ctx: &Context) -> Self {
@@ -158,7 +160,7 @@ impl Watcher {
     }
 
     /// The new list, once per change.
-    pub fn changed(&self) -> Option<Result<Vec<Device>, String>> {
+    pub fn changed(&self) -> Option<DeviceList> {
         self.0.lock().unwrap().take()
     }
 }

@@ -13,7 +13,9 @@ use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, Context, CursorIcon,
     DragValue, FontData, FontDefinitions, FontFamily, FontId, Frame, Key, Label, Layout, Mesh,
     Painter, PointerButton, Pos2, Rect, Response, RichText, Sense, Slider, Stroke, TextEdit,
-    TextureHandle, Theme, TopBottomPanel, Ui, Vec2, pos2, vec2,
+    TextureHandle, Theme, TopBottomPanel, Ui, Vec2, pos2,
+    text::{LayoutJob, TextWrapping},
+    vec2,
 };
 
 use crate::{
@@ -94,6 +96,9 @@ impl Zoom {
     }
 }
 
+/// Text for the footer, as good or bad news.
+type Outcome = Result<String, String>;
+
 enum Action {
     Choose(usize, Device),
     Resize(usize, Option<[usize; 2]>),
@@ -111,11 +116,8 @@ pub struct App {
     compare_zoom: Zoom,
     aligning: bool,
     mix: Mix,
-    message: Option<(Result<String, String>, Instant)>,
-    results: (
-        Sender<Result<String, String>>,
-        Receiver<Result<String, String>>,
-    ),
+    message: Option<(Outcome, Instant)>,
+    results: (Sender<Outcome>, Receiver<Outcome>),
 }
 
 impl App {
@@ -135,6 +137,7 @@ impl App {
             ctx.set_fonts(fonts);
         }
         ctx.all_styles_mut(|style| {
+            style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(200);
             style.spacing.button_padding = vec2(9.0, 5.0);
             style.spacing.interact_size.y = 28.0;
             style.spacing.item_spacing = vec2(8.0, 7.0);
@@ -298,7 +301,7 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
-    fn notify(&mut self, message: Result<String, String>) {
+    fn notify(&mut self, message: Outcome) {
         self.message = Some((message, Instant::now()));
     }
 
@@ -540,8 +543,11 @@ impl App {
     }
 
     fn live(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        // A wider gap keeps the two sets of controls visibly apart.
+        let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 20.0);
         ui.columns(2, |columns| {
             for (slot, ui) in columns.iter_mut().enumerate() {
+                ui.spacing_mut().item_spacing.x = spacing;
                 self.header(ui, slot, actions);
                 let (viewport, response) =
                     ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -618,8 +624,11 @@ impl App {
     }
 
     fn compare(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        // A wider gap keeps the two sets of controls visibly apart.
+        let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 20.0);
         ui.columns(2, |columns| {
             for (slot, ui) in columns.iter_mut().enumerate() {
+                ui.spacing_mut().item_spacing.x = spacing;
                 self.header(ui, slot, actions);
             }
         });
@@ -701,14 +710,21 @@ impl App {
             Reveal::TopBottom => Align2::LEFT_BOTTOM,
             _ => Align2::RIGHT_TOP,
         };
-        // Each label is hidden along with its picture.
+        // Labels use the corners of the whole view, so they stay apart even
+        // over a narrow picture. Each is hidden along with its picture.
+        let (mut a_side, mut b_side) = (viewport, viewport);
+        match reveal {
+            Reveal::LeftRight => (a_side.max.x, b_side.min.x) = (line.x, line.x),
+            Reveal::TopBottom => (a_side.max.y, b_side.min.y) = (line.y, line.y),
+            Reveal::Blend => {}
+        }
         let names = [self.name(0), self.name(1)];
         let label = |area: Rect, corner, slot: usize| {
             let painter = painter.with_clip_rect(area);
-            tag(&painter, visible, corner, slot, &names[slot]);
+            tag(&painter, viewport, corner, slot, &names[slot]);
         };
-        label(a_area, Align2::LEFT_TOP, 0);
-        label(b_area, b_corner, 1);
+        label(a_side, Align2::LEFT_TOP, 0);
+        label(b_side, b_corner, 1);
 
         if !blending {
             divider(&painter, visible, line, reveal);
@@ -771,7 +787,9 @@ fn draw(
     opacity: f32,
 ) {
     let mut mesh = Mesh::with_texture(texture.id());
-    let tint = Color32::from_white_alpha((opacity * 255.0).round() as u8);
+    // from_white_alpha would gamma-encode the color and brighten the blend.
+    let alpha = (opacity * 255.0).round() as u8;
+    let tint = Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha);
     for (pos, p) in corners {
         mesh.vertices.push(egui::epaint::Vertex {
             pos,
@@ -797,7 +815,10 @@ fn badge(painter: &Painter, rect: Rect, slot: usize) {
 
 /// The microscope's letter and name in a corner of its picture.
 fn tag(painter: &Painter, area: Rect, corner: Align2, slot: usize, name: &str) {
-    let galley = painter.layout_no_wrap(name.into(), FontId::proportional(15.0), Color32::WHITE);
+    let mut job =
+        LayoutJob::simple_singleline(name.into(), FontId::proportional(15.0), Color32::WHITE);
+    job.wrap = TextWrapping::truncate_at_width((area.width() / 2.0 - 70.0).max(40.0));
+    let galley = painter.layout_job(job);
     let size = vec2(galley.size().x + 44.0, 32.0);
     let rect = corner.align_size_within_rect(size, area.shrink(10.0));
     painter.rect_filled(rect, 7.0, Color32::from_black_alpha(170));

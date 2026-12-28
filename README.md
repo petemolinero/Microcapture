@@ -1,0 +1,42 @@
+# Microcapture
+
+A Windows viewer for two USB microscopes.
+
+- **Live feeds** shows both microscopes side by side.
+- **Compare** overlays them. Drag the divider, or the slider below, to reveal
+  one or the other. It can also split top to bottom, or blend the two.
+
+Each microscope has a letter, a color and a name you can edit. The microscopes
+report identical names to Windows, so the USB port tells them apart. Settings
+belong to the port: a microscope moved to another port appears as a new one.
+
+## Controls
+
+| Action | How |
+| --- | --- |
+| Zoom, reset zoom | Scroll, double-click |
+| Pan | Drag in Live feeds, right-drag in Compare |
+| Switch tabs | `1`, `2` |
+| Swap A and B | `X` |
+| Freeze or resume both | `Space` |
+| Save both, or the comparison | `S` |
+| Move the divider | Arrow keys |
+
+**Align B** moves, resizes and turns B so it lines up with A. While it is on,
+dragging and the arrow keys move B instead of the divider.
+
+Pictures are saved as PNG files in `Pictures\Microcapture` at the camera's full
+resolution, without the on-screen zoom. Settings are kept in
+`%APPDATA%\Microcapture\settings.json`.
+
+## Building
+
+```powershell
+cargo run --release
+cargo test --release
+cargo test --release -- --ignored --nocapture  # needs both microscopes
+```
+
+Close the app before running the hardware test. The GNU Rust toolchain also
+needs `dlltool.exe` and `as.exe` on `PATH`, for example from
+[w64devkit](https://github.com/skeeto/w64devkit).

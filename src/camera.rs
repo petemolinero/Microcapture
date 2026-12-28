@@ -184,7 +184,7 @@ impl Format {
         );
         let mut pixels = Vec::with_capacity(width * height);
         for line in bytes.chunks_exact(bytes.len() / height).take(height) {
-            for pair in line[..width * 2].chunks_exact(4) {
+            for pair in line[..width * 2].as_chunks::<4>().0 {
                 // YUY2 stores two luma values sharing one pair of chroma samples.
                 let u = pair[1] as i32 - 128;
                 let v = pair[3] as i32 - 128;
