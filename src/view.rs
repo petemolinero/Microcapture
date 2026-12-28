@@ -160,40 +160,42 @@ pub fn draw(
     painter.add(mesh);
 }
 
+/// A place in a corner that `fits`, or the nearest one along the edges.
+pub fn corner_spot(size: Vec2, inner: Rect, corner: Align2, fits: impl Fn(Rect) -> bool) -> Rect {
+    let start = corner.align_size_within_rect(size, inner);
+    let inward = -corner.to_sign();
+    let steps = |length: f32, by: usize| (0..length.max(1.0) as usize).step_by(by);
+    steps(inner.height() - size.y, 12)
+        .flat_map(|y| steps(inner.width() - size.x, 3).map(move |x| vec2(x as f32, y as f32)))
+        .map(|by| start.translate(by * inward))
+        .find(|rect| fits(*rect))
+        .unwrap_or(start)
+}
+
+/// Whether something is true anywhere along the outline of a small area.
+pub fn touches(rect: Rect, what: impl Fn(Pos2) -> bool) -> bool {
+    [0.0, 0.5, 1.0]
+        .iter()
+        .flat_map(|y| [0.0, 0.5, 1.0].map(|x| rect.lerp_inside(vec2(x, *y))))
+        .any(what)
+}
+
 /// Only the letter, in a corner of its picture. Moves along the edge if the
-/// picture is `missing` there.
+/// picture is `missing` there. Returns where it is.
 pub fn letter(
     painter: &Painter,
     area: Rect,
     corner: Align2,
     slot: usize,
     missing: impl Fn(Pos2) -> bool,
-) {
-    let size = vec2(28.0, 28.0);
-    let inner = area.shrink(INSET);
-    let start = corner.align_size_within_rect(size, inner);
-    let inward = -corner.to_sign();
+) -> Rect {
     let clip = painter.clip_rect();
-    let fits = |rect: &Rect| {
-        clip.contains_rect(*rect) && !view_corners(rect.expand(4.0)).into_iter().any(&missing)
-    };
-    let steps = |length: f32, by: usize| (0..length.max(1.0) as usize).step_by(by);
-    let rect = steps(inner.height() - size.y, 12)
-        .flat_map(|y| steps(inner.width() - size.x, 3).map(move |x| vec2(x as f32, y as f32)))
-        .map(|by| start.translate(by * inward))
-        .find(fits)
-        .unwrap_or(start);
+    let rect = corner_spot(vec2(28.0, 28.0), area.shrink(INSET), corner, |rect| {
+        clip.contains_rect(rect) && !touches(rect.expand(4.0), &missing)
+    });
     painter.rect_filled(rect.expand(2.0), 7.0, Color32::from_black_alpha(110));
     badge(painter, rect, slot);
-}
-
-fn view_corners(rect: Rect) -> [Pos2; 4] {
-    [
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-    ]
+    rect
 }
 
 /// The microscope's letter and name in a corner of its picture.
@@ -274,15 +276,18 @@ pub fn ruler(painter: &Painter, [from, to]: [Pos2; 2], text: &str, slot: usize) 
             painter.line_segment([end - tick, end + tick], stroke);
         }
     }
-    let up = if tick.y > 0.0 { -tick } else { tick };
-    let middle = from + (to - from) / 2.0 + up * 3.0;
-    pill(painter, middle, Align2::CENTER_CENTER, text);
+    let galley = painter.layout_no_wrap(text.into(), strong(14.0), Color32::WHITE);
+    let place = caption::beside([from, to], galley.size() + PILL, 10.0);
+    pill(painter, place.center(), Align2::CENTER_CENTER, text);
 }
+
+/// The padding of a pill, on both sides together.
+const PILL: Vec2 = vec2(16.0, 8.0);
 
 /// A few words over a picture.
 pub fn pill(painter: &Painter, at: Pos2, anchor: Align2, text: &str) -> Rect {
     let galley = painter.layout_no_wrap(text.into(), strong(14.0), Color32::WHITE);
-    let rect = anchor.anchor_size(at, galley.size() + vec2(16.0, 8.0));
+    let rect = anchor.anchor_size(at, galley.size() + PILL);
     painter.rect_filled(rect, 6.0, Color32::from_black_alpha(185));
     painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
     rect
@@ -293,18 +298,16 @@ pub fn degrees(angle: f32) -> String {
     format!("{angle:.1}°").replace('-', "−")
 }
 
-/// Shows how large things are. `mm` is what one point on screen shows.
-pub fn scale_bar(painter: &Painter, area: Rect, corner: Align2, mm: f32) {
+/// Shows how large things are. `mm` is what one point on screen shows, and
+/// `grown` goes from 0 to 1 when the bar is new.
+pub fn scale_bar(painter: &Painter, area: Rect, corner: Align2, mm: f32, grown: f32) {
     let (length, text) = caption::scale_bar(mm, 110.0);
     let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
     let width = length.max(galley.size().x);
-    let back = corner.align_size_within_rect(vec2(width + 20.0, 34.0), area.shrink(INSET));
+    let back = corner.align_size_within_rect(vec2(width + 20.0, 37.0), area.shrink(INSET));
     painter.rect_filled(back, 6.0, Color32::from_black_alpha(175));
-    let y = back.max.y - 9.0;
-    let bar = [
-        pos2(back.center().x - length / 2.0, y),
-        pos2(back.center().x + length / 2.0, y),
-    ];
+    let y = back.max.y - 11.0;
+    let bar = [-0.5, 0.5].map(|end| pos2(back.center().x + end * length * grown, y));
     painter.line_segment(bar, Stroke::new(2.0_f32, Color32::WHITE));
     for end in bar {
         painter.vline(

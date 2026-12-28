@@ -54,7 +54,8 @@ If it misses, move B close by hand and try again: it also searches around there.
 **Pick color** makes auto-align look only at what has a certain color, for example
 ink and not the lines on the paper. Click it, then click that color in either
 picture. Everything that would count is tinted while you choose. The cross next
-to the color goes back to using everything.
+to the color goes back to using everything. Afterwards that color lights up in both
+pictures for a moment, to show how well it meets.
 
 Patterns that repeat or look alike at any turn, such as rings, are the hardest.
 Lining up is not proof that two samples are the same.
@@ -67,21 +68,22 @@ turns, and the arrow keys nudge by a pixel, or ten with `Shift`.
 do not report their magnification, so lengths are in pixels at first. Measure
 something you know, such as a millimeter on a ruler, enter its real length and
 choose **Set scale**. Lengths are then real and a scale bar appears, also in saved
-pictures. **Use for both** gives the other microscope the same scale. Set it again
+pictures. `500 µm` and `2 cm` work too. Lines on the screen are saved with it. **Use for both** gives the other microscope the same scale. Set it again
 after changing the magnification.
 
 **A saved picture** in a microscope's `···` menu shows a picture from disk in its
-place, to compare with an earlier one. Dropping a picture on the window shows it
-as B. The play button above it goes back to the microscope.
+place, to compare with an earlier one. Dropping a picture on the left
+half of the window shows it as A, on the right half as B. The play button above
+it goes back to the microscope, and so does **Undo**, with the alignment from before.
 
 **Contrast** applies to both microscopes in both tabs, and to saved pictures.
 Click its symbol to go back to 100%, which leaves pictures as the camera sent
 them. It has no effect on auto-align.
 
 Pictures are saved as PNG files in `Pictures\Microcapture` at the camera's full
-resolution, without the on-screen zoom. Comparisons get a strip with the names,
-the date and how they were made, which can be turned off in the menu next to
-**Save**. Settings are kept in `%APPDATA%\Microcapture`.
+resolution, without the on-screen zoom. A strip below them has the names, the date,
+the scale and how they were made. It can be turned off in the menu next to **Save**,
+and is left out when the app opens the picture again. Settings are kept in `%APPDATA%\Microcapture`.
 
 ## Building
 

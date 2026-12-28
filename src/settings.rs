@@ -146,6 +146,11 @@ pub fn is_file(link: &str) -> bool {
     link.starts_with(FILE)
 }
 
+/// Where an opened picture is on disk.
+pub fn file_path(link: &str) -> Option<PathBuf> {
+    link.strip_prefix(FILE).map(PathBuf::from)
+}
+
 /// A stand-in device for a picture opened from disk.
 pub fn file_device(path: &std::path::Path) -> Device {
     let name = path.file_stem().unwrap_or(path.as_os_str());

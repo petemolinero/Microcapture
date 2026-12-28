@@ -1,12 +1,16 @@
 //! Measuring on the pictures, and how large things really are.
-use eframe::egui::{Align2, DragValue, Painter, PointerButton, Pos2, Rect, Response, RichText, Ui};
-use eframe::egui::{Sense, pos2, vec2};
+use std::time::Instant;
+
+use eframe::egui::{
+    Align, Align2, Key, Painter, PointerButton, Pos2, Rect, Response, RichText, Sense, Separator,
+    TextEdit, Ui, pos2, vec2,
+};
 
 use crate::{
     app::{App, GAP, Mode},
     caption,
     picture::{Orientation, fit},
-    theme::{self, HEIGHT, Tool, colors},
+    theme::{self, HEIGHT, LETTERS, Tool, colors},
     toast::{Kind, Reply, Toast},
     view,
 };
@@ -101,7 +105,7 @@ impl App {
     }
 
     /// The same in words, as a real length if the scale is known.
-    fn measurement(&self, slot: usize) -> Option<String> {
+    pub fn measurement(&self, slot: usize) -> Option<String> {
         let pixels = self.length(slot)?;
         Some(match self.mm_per_pixel(slot) {
             Some(mm) => caption::length_text(mm * pixels),
@@ -128,31 +132,42 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
             theme::badge(ui.painter(), rect, slot);
             // As wide as most lengths, so that the rest stays in place.
-            let (rect, _) = ui.allocate_exact_size(vec2(64.0, HEIGHT), Sense::hover());
             let (font, color) = (theme::strong(14.0), colors().bold);
-            let at = rect.left_center();
-            ui.painter()
-                .text(at, Align2::LEFT_CENTER, text, font, color);
-            ui.separator();
-            ui.add_space(4.0);
+            let galley = ui.painter().layout_no_wrap(text, font, color);
+            let wide = galley.size().x.max(52.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(wide, HEIGHT), Sense::hover());
+            let y = (rect.center().y - galley.size().y / 2.0).floor();
+            ui.painter().galley(pos2(rect.min.x, y), galley, color);
+            ui.add_space(12.0 - GAP);
+            ui.add(Separator::default().spacing(1.0));
+            ui.add_space(12.0 - GAP);
             ui.label(RichText::new("Real length").color(colors().weak));
-            let known = DragValue::new(&mut self.known_mm)
-                .speed(0.01)
-                .range(0.001..=1000.0)
-                .max_decimals(3)
-                .suffix(" mm");
-            ui.add_sized([84.0, HEIGHT], known);
+            let field = TextEdit::singleline(&mut self.known)
+                .hint_text("e.g. 1 mm")
+                .background_color(colors().raised)
+                .margin(vec2(8.0, 5.0))
+                .vertical_align(Align::Center)
+                .desired_width(72.0);
+            let field = ui.add(field);
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let known = caption::parse_length(&self.known).filter(|_| pixels >= 5.0);
             let about = "Use this known length as the scale. It holds until the \
                          magnification of the microscope changes";
-            let set = Tool::text("Set scale").hint(about, "");
-            if ui.add_enabled(pixels >= 5.0, set).clicked()
+            let mut set = Tool::text("Set scale").hint(about, "Enter");
+            if known.is_some() {
+                set = set.primary();
+            }
+            if (ui.add_enabled(known.is_some(), set).clicked() || entered)
+                && let Some(known) = known
                 && let Some(image) = &self.feeds[slot].image
             {
-                let wide = self.known_mm / pixels * image.size[0] as f32;
+                let wide = known / pixels * image.size[0] as f32;
                 self.settings.scope(&device).wide_mm = Some(wide);
+                self.known.clear();
+                self.scale_since = Some(Instant::now());
                 let mut toast = Toast::new(
                     Kind::Good,
-                    format!("Scale set for {}", self.name(slot)),
+                    format!("Scale set for {}", LETTERS[slot]),
                     "Set it again after changing the magnification.",
                 );
                 let other = self.feeds[1 - slot].device.as_ref();
@@ -169,8 +184,13 @@ impl App {
 
     /// `mm` is what one point on the screen shows.
     pub fn scale_bar(&self, painter: &Painter, area: Rect, corner: Align2, mm: Option<f32>) {
-        if let Some(mm) = mm {
-            view::scale_bar(painter, area, corner, mm);
+        let Some(mm) = mm else { return };
+        let grown = self
+            .scale_since
+            .map_or(1.0, |t| theme::ease(t.elapsed().as_secs_f32() / 0.35));
+        if grown < 1.0 {
+            painter.ctx().request_repaint();
         }
+        view::scale_bar(painter, area, corner, mm, grown);
     }
 }

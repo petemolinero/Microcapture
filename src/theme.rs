@@ -6,8 +6,9 @@ use std::sync::{
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, Context, CornerRadius, FontData, FontDefinitions,
-    FontFamily, FontId, FontTweak, IconData, Painter, Pos2, Rect, Response, Sense, Shadow, Shape,
-    Stroke, StrokeKind, TextStyle, Theme, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
+    FontFamily, FontId, FontTweak, Galley, IconData, Painter, Pos2, Rect, Response, Sense, Shadow,
+    Shape, Stroke, StrokeKind, TextStyle, Theme, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2,
+    vec2,
 };
 
 pub const LETTERS: [&str; 2] = ["A", "B"];
@@ -747,16 +748,35 @@ pub fn segmented<T: Copy + PartialEq>(
     *value != before
 }
 
+/// How far a row of icon buttons sticks out on the right, so that the last icon
+/// itself and not its invisible button ends near the edge.
+const OPTICAL: f32 = 5.0;
+
+/// A line as wide as there is room, which may end in an icon button.
+pub fn row<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = vec2(ui.available_width(), height);
+    let (mut rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    rect.max.x += OPTICAL;
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    add(&mut ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout)))
+}
+
+/// How far below the top of a text its first line stands.
+pub fn baseline(galley: &Galley) -> f32 {
+    let glyph = galley.rows.first().and_then(|row| row.glyphs.first());
+    glyph.map_or(0.0, |g| g.pos.y)
+}
+
 pub fn badge(painter: &Painter, rect: Rect, slot: usize) {
     painter.rect_filled(rect, 5.0, COLORS[slot]);
-    let font = strong(rect.height() * 0.64);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        LETTERS[slot],
-        font,
-        INK,
+    let size = rect.height() * 0.64;
+    let letter = painter.layout_no_wrap(LETTERS[slot].into(), strong(size), INK);
+    // Centers the capital itself, which has nothing below the line.
+    let at = pos2(
+        rect.center().x - letter.size().x / 2.0,
+        (rect.center().y + 0.35 * size - baseline(&letter)).round(),
     );
+    painter.galley(at, letter, INK);
 }
 
 /// A slider without its value. Works in steps of `1.0` on what it shows.

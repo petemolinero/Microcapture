@@ -7,10 +7,19 @@ use crate::{
     theme::{COLORS, INK, LETTERS, colors},
 };
 
+/// A measured line on a saved picture, in pixels.
+pub struct Line {
+    pub ends: [Pos2; 2],
+    pub text: String,
+    pub slot: usize,
+    /// Where its picture shows.
+    pub area: Rect,
+}
+
 /// What to write below, and on, a saved picture.
 pub struct Caption {
-    /// Which picture comes first, from the left or the top.
-    pub order: [usize; 2],
+    /// Which pictures it shows, from the left or the top.
+    pub order: Vec<usize>,
     pub names: [String; 2],
     pub details: String,
     /// Where to mark the pictures as A and B, in pixels.
@@ -22,16 +31,22 @@ pub struct Caption {
     pub scales: Vec<(f32, String, f32)>,
     /// Where the second picture starts, if they are next to each other.
     pub second: Option<f32>,
+    /// A scale bar below the picture instead of on it.
+    pub scale_below: Option<(f32, String)>,
 }
 
 struct Canvas {
     image: ColorImage,
+    clip: Rect,
 }
 
 impl Canvas {
     fn mix(&mut self, x: i32, y: i32, color: Color32, amount: f32) {
         let [w, h] = self.image.size;
         if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+            return;
+        }
+        if !self.clip.contains(pos2(x as f32 + 0.5, y as f32 + 0.5)) {
             return;
         }
         let pixel = &mut self.image.pixels[y as usize * w + x as usize];
@@ -50,6 +65,53 @@ impl Canvas {
                 self.mix(x, y, color, amount * (0.5 - outside).clamp(0.0, 1.0));
             }
         }
+    }
+
+    fn stroke(&mut self, [from, to]: [Pos2; 2], width: f32, color: Color32, amount: f32) {
+        let around = Rect::from_two_pos(from, to).expand(width);
+        let along = to - from;
+        let length = along.length_sq().max(1e-6);
+        for y in around.min.y.floor() as i32..around.max.y.ceil() as i32 {
+            for x in around.min.x.floor() as i32..around.max.x.ceil() as i32 {
+                let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                let t = ((p - from).dot(along) / length).clamp(0.0, 1.0);
+                let outside = (p - (from + along * t)).length() - width / 2.0;
+                self.mix(x, y, color, amount * (0.5 - outside).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    /// A measured line with its length next to it.
+    fn ruler(&mut self, font: &FontVec, line: &Line, unit: f32) {
+        self.clip = line.area;
+        let [from, to] = line.ends;
+        let tick = (to - from).normalized().rot90() * unit * 0.45;
+        let shades = [(0.3, Color32::BLACK, 0.55), (0.14, COLORS[line.slot], 1.0)];
+        for (width, color, amount) in shades {
+            for part in [
+                [from, to],
+                [from - tick, from + tick],
+                [to - tick, to + tick],
+            ] {
+                self.stroke(part, (unit * width).max(1.5), color, amount);
+            }
+        }
+        let size = unit * 0.95;
+        let plate = vec2(width(font, size, &line.text) + unit, unit * 1.5);
+        let place = beside(line.ends, plate, unit * 0.6);
+        self.fill(place, unit * 0.3, Color32::BLACK, 0.7);
+        let at = pos2(place.min.x + unit * 0.5, place.center().y);
+        self.text(font, size, at, &line.text, Color32::WHITE);
+        self.clip = Rect::EVERYTHING;
+    }
+
+    /// A bar of that length, with what it stands for above it.
+    fn scale(&mut self, font: &FontVec, bar: Rect, unit: f32, text: &str, color: Color32) {
+        self.fill(bar, 0.0, color, 1.0);
+        let size = unit * 0.95;
+        let x = bar.center().x - width(font, size, text) / 2.0;
+        let at = pos2(x, bar.center().y - unit * 0.95);
+        self.text(font, size, at, text, color);
     }
 
     /// Returns where the text ends. `y` is the middle of the line.
@@ -77,7 +139,8 @@ impl Canvas {
         self.fill(rect, rect.height() * 0.2, COLORS[slot], 1.0);
         let size = rect.height() * 0.8;
         let width = width(font, size, LETTERS[slot]);
-        let at = pos2(rect.center().x - width / 2.0, rect.center().y);
+        // Capitals have nothing below the line, so they would look low.
+        let at = rect.center() - vec2(width / 2.0, size * 0.048);
         self.text(font, size, at, LETTERS[slot], INK);
     }
 }
@@ -99,7 +162,34 @@ fn fitted(font: &FontVec, size: f32, text: &str, most: f32) -> String {
     short.trim_end().to_owned() + "…"
 }
 
-pub fn add(image: ColorImage, caption: &Caption) -> ColorImage {
+/// Where a label goes next to the middle of a line, `gap` clear of it.
+pub fn beside([from, to]: [Pos2; 2], size: Vec2, gap: f32) -> Rect {
+    let normal = (to - from).normalized().rot90();
+    let up = if normal.y > 0.0 || (normal.y == 0.0 && normal.x < 0.0) {
+        -normal
+    } else {
+        normal
+    };
+    let reach = (up.x.abs() * size.x + up.y.abs() * size.y) / 2.0;
+    let middle = from + (to - from) / 2.0;
+    Rect::from_center_size(middle + up * (reach + gap), size)
+}
+
+/// The size of the marks and the text for a picture this large.
+fn unit([w, h]: [usize; 2]) -> f32 {
+    (w.min(h) as f32 / 40.0).clamp(14.0, 40.0)
+}
+
+/// How wide a mark is.
+pub fn mark(size: [usize; 2]) -> f32 {
+    unit(size) * 1.7
+}
+
+/// Draws the measured `lines`, and adds the caption if there is one.
+pub fn add(image: ColorImage, lines: &[Line], caption: Option<&Caption>) -> ColorImage {
+    if lines.is_empty() && caption.is_none() {
+        return image;
+    }
     let load = |file: &str| {
         let bytes = std::fs::read(format!(r"C:\Windows\Fonts\{file}")).ok()?;
         FontVec::try_from_vec(bytes).ok()
@@ -108,17 +198,22 @@ pub fn add(image: ColorImage, caption: &Caption) -> ColorImage {
         return image;
     };
     let [w, h] = image.size;
-    let unit = (w.min(h) as f32 / 40.0).clamp(14.0, 40.0);
-    let strip = (unit * 4.2).round() as usize;
-    let mut pixels = image.pixels;
-    pixels.resize(w * (h + strip), colors().panel);
+    let unit = unit(image.size);
     let mut canvas = Canvas {
-        image: ColorImage {
-            size: [w, h + strip],
-            pixels,
-        },
+        image,
+        clip: Rect::EVERYTHING,
     };
+    for line in lines {
+        canvas.ruler(&strong, line, unit);
+    }
+    let Some(caption) = caption else {
+        return canvas.image;
+    };
+    let strip = (unit * 4.2).round() as usize;
+    canvas.image.pixels.resize(w * (h + strip), colors().panel);
+    canvas.image.size[1] = h + strip;
     let (wide, high) = (w as f32, h as f32);
+    let image_size = [w, h];
 
     let line = (unit * 0.12).max(2.0);
     let whole = Rect::from_min_size(Pos2::ZERO, vec2(wide, high));
@@ -140,7 +235,7 @@ pub fn add(image: ColorImage, caption: &Caption) -> ColorImage {
     }
     for (slot, at) in caption.marks.iter().enumerate() {
         if let Some(at) = at {
-            let mark = Rect::from_min_size(*at, vec2(unit * 1.7, unit * 1.7));
+            let mark = Rect::from_min_size(*at, Vec2::splat(mark(image_size)));
             canvas.badge(&strong, mark, slot);
         }
     }
@@ -159,16 +254,22 @@ pub fn add(image: ColorImage, caption: &Caption) -> ColorImage {
         );
         canvas.fill(back, unit * 0.3, Color32::BLACK, 0.6);
         let bar = Rect::from_center_size(pos2(middle, bottom), vec2(*length, unit * 0.22));
-        canvas.fill(bar, 0.0, Color32::WHITE, 1.0);
-        let at = pos2(middle - text_width / 2.0, bottom - unit * 0.95);
-        canvas.text(&strong, size, at, text, Color32::WHITE);
+        canvas.scale(&strong, bar, unit, text, Color32::WHITE);
+    }
+    let mut below = 0.0;
+    if let Some((length, text)) = &caption.scale_below {
+        let taken = length.max(width(&strong, unit * 0.95, text));
+        below = taken + unit * 2.0;
+        let center = pos2(wide - unit - taken / 2.0, high + unit * 2.75);
+        let bar = Rect::from_center_size(center, vec2(*length, unit * 0.22));
+        canvas.scale(&strong, bar, unit, text, colors().bold);
     }
 
     // First line: which picture is which. Second line: how it was made.
     let mut x = unit;
     let y = high + unit * 1.35;
-    let most = wide / 2.0 - unit * 3.4;
-    for (i, slot) in caption.order.into_iter().enumerate() {
+    let most = (wide - below) / caption.order.len() as f32 - unit * 3.4;
+    for (i, slot) in caption.order.iter().copied().enumerate() {
         if let (1, Some(start)) = (i, caption.second) {
             x = start + unit;
         }
@@ -179,7 +280,12 @@ pub fn add(image: ColorImage, caption: &Caption) -> ColorImage {
         let at = pos2(mark.max.x + unit * 0.5, y);
         x = canvas.text(&strong, unit * 1.15, at, &name, colors().bold) + unit * 1.4;
     }
-    let details = fitted(&font, unit * 0.95, &caption.details, wide - unit * 2.0);
+    let details = fitted(
+        &font,
+        unit * 0.95,
+        &caption.details,
+        wide - below - unit * 2.0,
+    );
     let at = pos2(unit, high + unit * 3.05);
     canvas.text(&font, unit * 0.95, at, &details, colors().weak);
     canvas.image
@@ -196,6 +302,24 @@ pub fn scale_bar(mm: f32, target: f32) -> (f32, String) {
         .find(|n| *n <= most)
         .unwrap_or(power);
     (length / mm, length_text(length))
+}
+
+/// Reads a length in millimeters, or in the unit that follows it.
+pub fn parse_length(text: &str) -> Option<f32> {
+    let text = text.trim().replace(',', ".").to_lowercase();
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(end);
+    let factor = match unit.trim() {
+        "" | "mm" => 1.0,
+        "µm" | "μm" | "um" => 0.001,
+        "cm" => 10.0,
+        "in" | "\"" => 25.4,
+        _ => return None,
+    };
+    let mm = number.parse::<f32>().ok()? * factor;
+    (1e-4..=1e4).contains(&mm).then_some(mm)
 }
 
 /// A length as people write it.
@@ -234,6 +358,22 @@ mod tests {
     }
 
     #[test]
+    fn lengths_can_be_typed_in_several_ways() {
+        for (text, mm) in [
+            ("1", 1.0),
+            (" 0,5 mm", 0.5),
+            ("500 µm", 0.5),
+            ("250um", 0.25),
+            ("2 cm", 20.0),
+        ] {
+            assert!((parse_length(text).unwrap() - mm).abs() < 1e-5, "{text}");
+        }
+        for text in ["", "mm", "0", "-1", "1 mile", "1.2.3"] {
+            assert_eq!(parse_length(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn scale_bars_have_round_lengths() {
         for (mm, text) in [(0.01, "1 mm"), (0.002, "0.2 mm"), (0.0004, "50 µm")] {
             let (pixels, name) = scale_bar(mm, 100.0);
@@ -243,18 +383,48 @@ mod tests {
     }
 
     #[test]
+    fn labels_stay_clear_of_their_line() {
+        let size = vec2(60.0, 26.0);
+        for i in 0..36 {
+            let end = pos2(100.0, 100.0) + Vec2::angled(i as f32 / 36.0 * 6.2832) * 90.0;
+            let place = beside([pos2(100.0, 100.0), end], size, 10.0);
+            for t in 0..=20 {
+                let on_line = pos2(100.0, 100.0).lerp(end, t as f32 / 20.0);
+                assert!(place.distance_to_pos(on_line) > 7.0, "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn measured_lines_stay_on_their_picture() {
+        let gray = Color32::from_gray(200);
+        let line = Line {
+            ends: [pos2(20.0, 150.0), pos2(380.0, 150.0)],
+            text: "1 mm".into(),
+            slot: 0,
+            area: Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 300.0)),
+        };
+        let out = add(ColorImage::new([400, 300], gray), &[line], None);
+        assert_eq!(out.size, [400, 300]);
+        let amber = out[(100, 150)];
+        assert!(amber.r() - amber.b() > 150, "{amber:?}");
+        assert_eq!(out[(300, 150)], gray);
+    }
+
+    #[test]
     fn captions_add_a_strip_and_leave_the_rest_alone() {
         let image = ColorImage::new([400, 300], Color32::from_rgb(200, 100, 50));
         let caption = Caption {
-            order: [0, 1],
+            order: vec![0, 1],
             names: ["Left one".into(), "A very long name ".repeat(9)],
             details: "Left / right".into(),
             marks: [None, None],
             divider: None,
             scales: vec![(80.0, "1 mm".into(), 400.0)],
             second: None,
+            scale_below: None,
         };
-        let out = add(image, &caption);
+        let out = add(image, &[], Some(&caption));
         assert_eq!(out.size[0], 400);
         assert!(out.size[1] > 330);
         let same = |p: &Color32| *p == Color32::from_rgb(200, 100, 50);

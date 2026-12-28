@@ -2,7 +2,7 @@
 //! the pictures. The comparison itself is in `compare`.
 use std::{
     os::windows::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc,
@@ -15,22 +15,22 @@ use std::{
 use eframe::egui::{
     self, Align, CentralPanel, ColorImage, Context, CursorIcon, DragValue, Frame, Key, Layout,
     Margin, Modifiers, Pos2, Rect, Response, RichText, TextureHandle, TopBottomPanel, Ui, Vec2,
-    ViewportCommand, pos2, vec2,
+    ViewportCommand, emath::TSTransform, pos2, vec2,
 };
 
 use crate::{
     align::{self, Found, Quality},
     camera::Device,
-    caption::{self, Caption},
+    caption::{self, Caption, Line},
     compare::Grip,
     feed::{Feed, Watcher},
     header, help,
     history::{Arrangement, History},
     measure::Sheet,
-    picture::{self, Alignment, Mix, Orientation},
-    settings::{Reveal, Settings, Tab, assign, file_device, is_file},
-    theme::{self, Icon, LETTERS, Tool, colors, ease, hint, keycap, segmented},
-    toast::{Kind, Reply, Saved, Spot, Toast, Toasts},
+    picture::{self, Alignment, Mix, Notes, Orientation},
+    settings::{Reveal, Settings, Tab, assign, file_device, file_path, is_file},
+    theme::{self, HEIGHT, Icon, LETTERS, Tool, colors, ease, hint, keycap, segmented},
+    toast::{Form, Kind, Reply, Saved, Spot, Toast, Toasts},
     view::{self, INSET, Zoom},
 };
 
@@ -76,7 +76,7 @@ enum News {
     Saved(Saved),
     Copied(Arc<ColorImage>),
     Failed(&'static str, String),
-    Opened(usize, PathBuf, ColorImage),
+    Opened(usize, PathBuf, ColorImage, Notes),
 }
 
 pub struct Search {
@@ -130,9 +130,20 @@ pub struct App {
     pub short: bool,
     /// A measured line on each camera image.
     pub rulers: [Option<[Pos2; 2]>; 2],
-    /// Which picture was measured last, and how long that really is.
+    /// Which picture was measured last, and how long that really is, as typed.
     pub measured: usize,
-    pub known_mm: f32,
+    pub known: String,
+    /// When the scale was last set, to draw the eye to the scale bar.
+    pub scale_since: Option<Instant>,
+    /// When a color last served to line up, to show where both have it.
+    pub proof: Option<Instant>,
+    /// When A and B last changed places.
+    swapped: Option<Instant>,
+    /// Whether keys went to a text field in the last frame. The one that
+    /// leaves the field, such as Esc, is not a shortcut either.
+    typing: bool,
+    /// The panel over the pictures, if there is one.
+    panel: Option<Rect>,
     /// Where the divider was before a click, in case it becomes two.
     pub split_before: f32,
     /// The onion skin to go back to after adjusting by hand.
@@ -176,7 +187,12 @@ impl App {
             short: false,
             rulers: [None; 2],
             measured: 0,
-            known_mm: 1.0,
+            known: String::new(),
+            scale_since: None,
+            proof: None,
+            swapped: None,
+            typing: false,
+            panel: None,
             split_before: 0.5,
             lent_onion: None,
             grip: None,
@@ -256,7 +272,7 @@ impl App {
         }
     }
 
-    fn step(&mut self, back: bool) {
+    fn step(&mut self, back: bool, ctx: &Context) {
         let now = self.arrangement();
         let to = if back {
             self.history.undo(now.clone())
@@ -265,13 +281,11 @@ impl App {
         };
         let Some(to) = to else { return };
         self.toasts.clear();
-        if to.slots != now.slots {
-            self.settings.slots = to.slots;
-            self.swap_views();
-            self.glide = None;
-            self.settings.alignment = to.alignment;
+        let other = to.slots != now.slots;
+        if other && !self.show_again(to.slots, ctx) {
+            return;
         }
-        let mut turned = false;
+        let mut turned = other;
         for (link, orientation) in to.orientations {
             if let Some(scope) = self.settings.scopes.get_mut(&link) {
                 turned |= scope.orientation != orientation;
@@ -284,6 +298,50 @@ impl App {
         } else {
             self.glide_to(to.alignment);
         }
+    }
+
+    /// Goes back to earlier pictures. Returns whether they are all there.
+    fn show_again(&mut self, slots: [Option<String>; 2], ctx: &Context) -> bool {
+        let now = &self.settings.slots;
+        if slots[0] == now[1] || slots[1] == now[0] {
+            self.settings.slots.swap(0, 1);
+            self.swap_views();
+        }
+        for (slot, link) in slots.into_iter().enumerate() {
+            let Some(link) = link.filter(|l| self.settings.slots[slot].as_ref() != Some(l)) else {
+                continue;
+            };
+            let problem = if let Some(path) = file_path(&link) {
+                match picture::load(&path) {
+                    Ok((image, notes)) => {
+                        self.show_file(slot, &path, image, notes);
+                        continue;
+                    }
+                    Err(e) => format!("{e:#}"),
+                }
+            } else if let Some(device) = self.devices.iter().find(|d| d.link == link) {
+                self.open(slot, device.clone(), ctx);
+                continue;
+            } else {
+                "That microscope is not plugged in.".into()
+            };
+            self.history = History::new(self.arrangement());
+            self.problem("The earlier picture is not available", problem);
+            return false;
+        }
+        true
+    }
+
+    fn show_file(&mut self, slot: usize, path: &Path, image: ColorImage, notes: Notes) {
+        let before = self.settings.slots[slot].take();
+        if before.as_ref().is_some_and(|link| !is_file(link)) {
+            self.was_live[slot] = before;
+        }
+        let device = file_device(path);
+        self.settings.scope(&device).wide_mm = notes.wide_mm;
+        self.settings.slots[slot] = Some(device.link.clone());
+        self.feeds[slot].show_file(device, image);
+        self.rulers[slot] = None;
     }
 
     fn open(&mut self, slot: usize, device: Device, ctx: &Context) {
@@ -306,6 +364,22 @@ impl App {
         self.glide = None;
         self.settings.slots.swap(0, 1);
         self.swap_views();
+        self.swapped = Some(Instant::now());
+    }
+
+    /// Where to draw a part of the window while A and B change places.
+    pub fn crossing(&mut self, ui: &Ui, slot: usize) -> TSTransform {
+        let Some(since) = self.swapped else {
+            return TSTransform::IDENTITY;
+        };
+        let t = since.elapsed().as_secs_f32() / 0.26;
+        if t >= 1.0 {
+            self.swapped = None;
+            return TSTransform::IDENTITY;
+        }
+        ui.ctx().request_repaint();
+        let away = (ui.max_rect().width() + GROUP) * (1.0 - ease(t));
+        TSTransform::from_translation(vec2(if slot == 0 { away } else { -away }, 0.0))
     }
 
     fn apply(&mut self, action: Action, ctx: &Context) {
@@ -314,7 +388,9 @@ impl App {
                 if self.feeds[1 - slot].device.as_ref() == Some(&device) {
                     self.swap();
                 } else {
+                    self.history.commit(self.arrangement());
                     self.open(slot, device, ctx);
+                    self.history.commit(self.arrangement());
                 }
             }
             Action::Resize(slot, size) => {
@@ -351,11 +427,14 @@ impl App {
         }
         self.settings.scope(&device).orientation.rotate();
         if self.is_aligned() && self.settings.tab == Tab::Compare {
-            let text = match slot {
-                0 => "B turned along with A.",
-                _ => "To turn B on its own, use Adjust by hand.",
+            let (title, text) = match slot {
+                0 => ("The pictures stay lined up", "B turned along with A."),
+                _ => (
+                    "B is lined up, so it did not turn",
+                    "Use Adjust by hand to turn it.",
+                ),
             };
-            self.tell(Toast::new(Kind::Good, "The pictures stay lined up", text));
+            self.tell(Toast::new(Kind::Good, title, text));
         }
     }
 
@@ -388,7 +467,11 @@ impl App {
         };
         let before = free().find(|d| Some(&d.link) == self.was_live[slot].as_ref());
         match before.or(free().next()).cloned() {
-            Some(device) => self.open(slot, device, ctx),
+            Some(device) => {
+                self.history.commit(self.arrangement());
+                self.open(slot, device, ctx);
+                self.history.commit(self.arrangement());
+            }
             None => self.tell(Toast::new(
                 Kind::Caution,
                 "No microscope to go back to",
@@ -481,6 +564,7 @@ impl App {
                 if compares {
                     self.pulse = Some(Instant::now());
                     self.sweep = Some(Instant::now());
+                    self.proof = self.settings.align_color.map(|_| Instant::now());
                 }
                 let (kind, title, text) = match found.quality {
                     Quality::Detail => (
@@ -492,6 +576,12 @@ impl App {
                         Kind::Caution,
                         "Lined up similar shapes",
                         "They are alike but not identical. Hold Q or W to check by eye.",
+                    ),
+                    Quality::Partly => (
+                        Kind::Caution,
+                        "Only partly fits",
+                        "Much of that color has no counterpart. Hold Q or W to check, \
+                         or pick another color.",
                     ),
                     Quality::Pattern => (
                         Kind::Caution,
@@ -527,7 +617,7 @@ impl App {
             self.settings.onion_strength = 0.5;
         }
         self.mode = mode;
-        self.matches = None;
+        (self.matches, self.proof) = (None, None);
     }
 
     pub fn toggle_mode(&mut self, mode: Mode) {
@@ -627,7 +717,7 @@ impl App {
         let mut parts = vec![picture::date()];
         if what == What::SideBySide {
             parts.push("Side by side".into());
-        } else {
+        } else if what == What::View {
             let percent = |v: f32| (v * 100.0).round() as i32;
             parts.push(match self.settings.reveal {
                 Reveal::LeftRight => "Left / right".into(),
@@ -672,12 +762,57 @@ impl App {
         let a_scale = self.mm_on_a(0).or(self.mm_on_a(1));
         let sizes = self.sizes();
         let own_scales = [self.mm_per_pixel(0), self.mm_per_pixel(1)];
-        let render = move || -> Vec<(Vec<String>, ColorImage)> {
+        // Measured lines are saved as long as they are on the screen.
+        let rulers = [0, 1].map(|slot| {
+            let line = self.rulers[slot].filter(|_| self.mode == Mode::Measure)?;
+            Some((line.map(|q| turns[slot].shown(q)), self.measurement(slot)?))
+        });
+        let render = move || -> Vec<(Vec<String>, ColorImage, Notes)> {
             let images = images.map(|i| i.map(|i| picture::with_contrast(&i, contrast)));
+            let line = |slot: usize, area: Rect, place: &dyn Fn(Pos2) -> Pos2| {
+                let (ends, text) = rulers[slot].clone()?;
+                Some(Line {
+                    ends: ends.map(place),
+                    text,
+                    slot,
+                    area,
+                })
+            };
+            let mut caption = Caption {
+                order: vec![0, 1],
+                names: names.clone(),
+                details,
+                marks: [None, None],
+                divider: None,
+                scales: Vec::new(),
+                second: None,
+                scale_below: None,
+            };
+            let whole =
+                |[w, h]: [usize; 2]| Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
+            // The picture itself stays clean; everything about it goes below.
             let one = |slot: usize| {
-                let image = images[slot].as_ref()?;
+                let image = picture::oriented(images[slot].as_ref()?, turns[slot]);
+                let ([wide, high], area) = (image.size, whole(image.size));
+                let mm = own_scales[slot];
+                let caption = Caption {
+                    order: vec![slot],
+                    names: names.clone(),
+                    details: caption.details.clone(),
+                    scale_below: mm.map(|mm| caption::scale_bar(mm, wide as f32 / 6.0)),
+                    marks: [None, None],
+                    scales: Vec::new(),
+                    ..caption
+                };
+                let place = |p: Pos2| (p.to_vec2() * area.size()).to_pos2();
+                let lines: Vec<_> = line(slot, area, &place).into_iter().collect();
+                let notes = Notes {
+                    wide_mm: mm.map(|mm| mm * wide as f32),
+                    height: captioned.then_some(high),
+                };
                 let label = vec![LETTERS[slot].to_owned(), names[slot].clone()];
-                Some((label, picture::oriented(image, turns[slot])))
+                let image = caption::add(image, &lines, captioned.then_some(&caption));
+                Some((label, image, notes))
             };
             let (a, b) = match (what, &images) {
                 (What::One(slot), _) => return one(slot).into_iter().collect(),
@@ -685,61 +820,91 @@ impl App {
                 (_, [Some(a), Some(b)]) => ((a, turns[0]), (b, turns[1])),
                 _ => return Vec::new(),
             };
-            let mut caption = Caption {
-                order: [0, 1],
-                names: names.clone(),
-                details,
-                marks: [None, None],
-                divider: None,
-                scales: Vec::new(),
-                second: None,
-            };
+            let mut lines = Vec::new();
+            let mut notes = Notes::default();
             let (kind, image) = if what == What::SideBySide {
                 let (image, start) = picture::side_by_side(a, b);
-                caption.marks = [
-                    Some(pos2(16.0, 16.0)),
-                    Some(pos2(start as f32 + 16.0, 16.0)),
-                ];
-                caption.second = Some(start as f32);
+                let start = start as f32;
+                caption.marks = [Some(pos2(16.0, 16.0)), Some(pos2(start + 16.0, 16.0))];
+                caption.second = Some(start);
                 // Both are as tall as the taller one.
                 let (high, wide) = (image.size[1] as f32, image.size[0] as f32);
-                let shown = [(sizes.0, start as f32 - picture::BETWEEN), (sizes.1, wide)];
-                for (mm, (size, right)) in own_scales.into_iter().zip(shown) {
-                    if let Some(mm) = mm {
+                let shown = [
+                    (0, sizes.0, 0.0, start - picture::BETWEEN),
+                    (1, sizes.1, start, wide),
+                ];
+                for (slot, size, left, right) in shown {
+                    if let Some(mm) = own_scales[slot] {
                         let mm = mm * size.y / high;
                         let (length, text) = caption::scale_bar(mm, size.x * high / size.y / 6.0);
                         caption.scales.push((length, text, right));
                     }
+                    let area = Rect::from_min_max(pos2(left, 0.0), pos2(right, high));
+                    let place = |p: Pos2| area.min + p.to_vec2() * area.size();
+                    lines.extend(line(slot, area, &place));
                 }
                 ("Side-by-side", image)
             } else {
                 let image = picture::combined(a, b, alignment, mix, onion);
-                let (wide, high) = (image.size[0] as f32, image.size[1] as f32);
-                // A mark at the far edge has about this size.
-                let mark = (wide.min(high) / 40.0).clamp(14.0, 40.0) * 1.7 + 16.0;
-                let ends = match mix {
-                    Mix::TopBottom(_) => [pos2(16.0, 16.0), pos2(16.0, high - mark)],
-                    _ => [pos2(16.0, 16.0), pos2(wide - mark, 16.0)],
+                let area = whole(image.size);
+                let mut areas = [area; 2];
+                match mix {
+                    Mix::LeftRight(x) => {
+                        areas[0].max.x = area.width() * x;
+                        areas[1].min.x = areas[0].max.x;
+                    }
+                    Mix::TopBottom(y) => {
+                        areas[0].max.y = area.height() * y;
+                        areas[1].min.y = areas[0].max.y;
+                    }
+                    Mix::Blend(_) => {}
+                }
+                let on_b = |p: Pos2| {
+                    let p = (p.to_vec2() / area.size()).to_pos2();
+                    alignment.unplace(p, sizes.1, sizes.0)
                 };
                 if !matches!(mix, Mix::Blend(_)) {
-                    caption.order = order;
-                    let at = |slot: usize| Some(ends[(order[1] == slot) as usize]);
-                    caption.marks = [at(0), at(1)];
+                    let mark = Vec2::splat(caption::mark(image.size));
+                    let far = match mix {
+                        Mix::TopBottom(_) => egui::Align2::LEFT_BOTTOM,
+                        _ => egui::Align2::RIGHT_TOP,
+                    };
+                    for (i, corner) in [egui::Align2::LEFT_TOP, far].into_iter().enumerate() {
+                        let slot = order[i];
+                        // On its own picture, as on the screen.
+                        let missing =
+                            |p| slot == 1 && onion == 0.0 && !view::WHOLE.contains(on_b(p));
+                        let fits = |rect: Rect| {
+                            areas[i].contains_rect(rect)
+                                && !view::touches(rect.expand(6.0), missing)
+                        };
+                        let spot = view::corner_spot(mark, area.shrink(16.0), corner, fits);
+                        caption.marks[slot] = Some(spot.min);
+                    }
+                    caption.order = order.to_vec();
                     caption.divider = Some(mix);
                 }
                 if let Some(mm) = a_scale {
-                    let (length, text) = caption::scale_bar(mm, wide / 6.0);
-                    caption.scales.push((length, text, wide));
+                    let (length, text) = caption::scale_bar(mm, area.width() / 6.0);
+                    caption.scales.push((length, text, area.width()));
+                    notes.wide_mm = Some(mm * area.width());
+                }
+                let place = |slot: usize, p: Pos2| {
+                    let p = match slot {
+                        0 => p,
+                        _ => alignment.place(p, sizes.1, sizes.0),
+                    };
+                    (p.to_vec2() * area.size()).to_pos2()
+                };
+                for (i, slot) in order.into_iter().enumerate() {
+                    lines.extend(line(slot, areas[i], &|p| place(slot, p)));
                 }
                 ("Compare", image)
             };
-            let image = if captioned {
-                caption::add(image, &caption)
-            } else {
-                image
-            };
+            notes.height = captioned.then_some(image.size[1]);
+            let image = caption::add(image, &lines, captioned.then_some(&caption));
             let [a, b] = names;
-            vec![(vec![kind.to_owned(), a, b], image)]
+            vec![(vec![kind.to_owned(), a, b], image, notes)]
         };
         self.flash = Some(Instant::now());
         let (sender, ctx) = (self.news.0.clone(), ctx.clone());
@@ -749,18 +914,18 @@ impl App {
                 pictures
                     .into_iter()
                     .next()
-                    .map(|(_, image)| News::Copied(Arc::new(image)))
+                    .map(|(_, image, _)| News::Copied(Arc::new(image)))
             } else {
                 let paths: anyhow::Result<Vec<_>> = pictures
                     .iter()
-                    .map(|(label, image)| {
+                    .map(|(label, image, notes)| {
                         let path = picture::folder().join(picture::file_name(label));
-                        picture::save(image, &path).map(|()| path)
+                        picture::save_with(image, &path, *notes).map(|()| path)
                     })
                     .collect();
                 match paths {
                     Ok(paths) => {
-                        let images = pictures.into_iter().map(|(_, i)| Arc::new(i)).collect();
+                        let images = pictures.into_iter().map(|(_, i, _)| Arc::new(i)).collect();
                         Some(News::Saved(Saved { paths, images }))
                     }
                     Err(e) => Some(News::Failed(
@@ -788,7 +953,7 @@ impl App {
     fn reply(&mut self, reply: Reply, ctx: &Context) {
         let opened = match reply {
             Reply::Undo => {
-                self.step(true);
+                self.step(true, ctx);
                 return;
             }
             Reply::Copy(image) => {
@@ -801,6 +966,7 @@ impl App {
                         self.settings.scope(&device).wide_mm = Some(wide);
                     }
                 }
+                self.scale_since = Some(Instant::now());
                 self.tell(Toast::new(
                     Kind::Good,
                     "Scale set for both",
@@ -879,22 +1045,22 @@ impl App {
                 News::Saved(saved) => self.report(Toast::saved(ctx, saved)),
                 News::Copied(image) => self.copied(ctx, &image),
                 News::Failed(title, text) => self.problem(title, text),
-                News::Opened(slot, path, image) => {
-                    let before = self.settings.slots[slot].take();
-                    if before.as_ref().is_some_and(|link| !is_file(link)) {
-                        self.was_live[slot] = before;
-                    }
-                    let device = file_device(&path);
-                    self.settings.scope(&device);
-                    self.settings.slots[slot] = Some(device.link.clone());
+                News::Opened(slot, path, image, notes) => {
+                    self.history.commit(self.arrangement());
+                    let aligned = self.is_aligned();
+                    self.glide = None;
                     self.settings.alignment = Alignment::default();
-                    self.feeds[slot].show_file(device, image);
-                    self.rulers[slot] = None;
-                    self.tell(Toast::new(
-                        Kind::Good,
-                        format!("Showing a saved picture as {}", LETTERS[slot]),
-                        "The play button above it goes back to the microscope.",
-                    ));
+                    self.show_file(slot, &path, image, notes);
+                    self.history.commit(self.arrangement());
+                    let title = format!("{} is a saved picture", LETTERS[slot]);
+                    self.tell(if aligned {
+                        let text =
+                            "The alignment belonged to the picture before it and was cleared.";
+                        Toast::new(Kind::Caution, title, text).undoable()
+                    } else {
+                        let text = "The play button above it goes back to the microscope.";
+                        Toast::new(Kind::Good, title, text)
+                    });
                 }
             }
         }
@@ -934,7 +1100,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() || self.typing {
             return;
         }
         let pressed = |modifiers: Modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
@@ -947,10 +1113,10 @@ impl App {
             return;
         }
         if pressed(ctrl | shift, Key::Z) || pressed(ctrl, Key::Y) {
-            self.step(false);
+            self.step(false, ctx);
         }
         if pressed(ctrl, Key::Z) {
-            self.step(true);
+            self.step(true, ctx);
         }
         // egui turns Ctrl+C into an event of its own.
         if ctx.input(|i| i.events.contains(&egui::Event::Copy)) || pressed(ctrl, Key::C) {
@@ -1024,8 +1190,8 @@ impl App {
     // --- Bars --------------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let compact = ui.available_width() < 1240.0;
-        ui.horizontal(|ui| {
+        let narrow = ui.available_width() < 1240.0;
+        theme::row(ui, HEIGHT + 2.0, |ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             let before = self.settings.tab;
             segmented(
@@ -1065,7 +1231,7 @@ impl App {
             if ui.add(reset).clicked() {
                 self.settings.contrast = 1.0;
             }
-            let width = if compact { 84.0 } else { 140.0 };
+            let width = if narrow { 72.0 } else { 140.0 };
             let mut percent = self.settings.contrast * 100.0;
             let slider = theme::slider(ui, &mut percent, [25.0, 400.0], true, width);
             // 100% is easy to find again.
@@ -1078,6 +1244,18 @@ impl App {
                 .suffix("%");
             if ui.add(value).changed() || slider.changed() {
                 self.settings.contrast = percent / 100.0;
+            }
+            ui.add_space(GROUP - GAP);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let now = self.arrangement();
+            let undo =
+                Tool::icon(Icon::Undo).hint("Undo a move, rotation, mirroring or swap", "Ctrl+Z");
+            if ui.add_enabled(self.history.can_undo(&now), undo).clicked() {
+                self.step(true, ui.ctx());
+            }
+            let redo = Tool::icon(Icon::Redo).hint("Redo", "Ctrl+Y");
+            if ui.add_enabled(self.history.can_redo(&now), redo).clicked() {
+                self.step(false, ui.ctx());
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1103,28 +1281,32 @@ impl App {
                 }
                 ui.add_space(GROUP - 8.0);
                 self.save_buttons(ui, actions);
+                // Labels go once they no longer fit. Link zoom counts in both
+                // tabs, so that nothing else moves when switching.
+                let wide = |icon, text| Tool::new(icon, text).width(ui);
+                let freeze = wide(Icon::Pause, "Freeze").max(wide(Icon::Pause, "Frozen"));
+                let link = wide(Icon::Link, "Link zoom");
+                let rest = freeze + wide(Icon::Swap, "Swap") + wide(Icon::Ruler, "Measure");
+                let room = ui.available_width() - 4.0 * GAP - 12.0;
+                let compact = room < rest + HEIGHT + 2.0;
+                let short_link = room < rest + link;
                 ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { GAP };
                 ui.add_space(GROUP - GAP);
-                let frozen = self.all_frozen();
-                let (icon, text, about) = if frozen {
-                    (Icon::Play, "Resume", "Go back to live pictures")
-                } else {
-                    (Icon::Pause, "Freeze", "Hold both pictures still")
-                };
                 let tool = |icon, text| match compact {
                     true => Tool::icon(icon),
                     false => Tool::new(icon, text),
                 };
-                if ui
-                    .add_enabled(
-                        self.can_save(What::Each),
-                        tool(icon, text)
-                            .at_least(if compact { 0.0 } else { 94.0 })
-                            .selected(frozen)
-                            .hint(about, "Space"),
-                    )
-                    .clicked()
-                {
+                let frozen = self.all_frozen();
+                let (text, about) = if frozen {
+                    ("Frozen", "Go back to live pictures")
+                } else {
+                    ("Freeze", "Hold both pictures still")
+                };
+                let pause = tool(Icon::Pause, text)
+                    .at_least(if compact { 0.0 } else { freeze })
+                    .selected(frozen)
+                    .hint(about, "Space");
+                if ui.add_enabled(self.can_save(What::Each), pause).clicked() {
                     self.freeze();
                 }
                 if ui
@@ -1133,38 +1315,21 @@ impl App {
                 {
                     self.swap();
                 }
-                let measuring = self.mode == Mode::Measure;
-                if ui
-                    .add(
-                        tool(Icon::Ruler, "Measure")
-                            .selected(measuring)
-                            .hint("Measure a distance, or set the scale for a scale bar", "M"),
-                    )
-                    .clicked()
-                {
+                let measure = tool(Icon::Ruler, "Measure")
+                    .selected(self.mode == Mode::Measure)
+                    .hint("Measure a distance, or set the scale for a scale bar", "M");
+                if ui.add(measure).clicked() {
                     self.toggle_mode(Mode::Measure);
                 }
-                if self.settings.tab == Tab::Live
-                    && ui
-                        .add(
-                            tool(Icon::Link, "Link zoom")
-                                .selected(self.settings.linked)
-                                .hint("Zoom and pan both pictures together", "L"),
-                        )
-                        .clicked()
-                {
+                let link = match short_link {
+                    true => Tool::icon(Icon::Link),
+                    false => Tool::new(Icon::Link, "Link zoom"),
+                };
+                let link = link
+                    .selected(self.settings.linked)
+                    .hint("Zoom and pan both pictures together", "L");
+                if self.settings.tab == Tab::Live && ui.add(link).clicked() {
                     self.toggle_link();
-                }
-                ui.add_space(GROUP - 8.0);
-                let now = self.arrangement();
-                let redo = Tool::icon(Icon::Redo).hint("Redo", "Ctrl+Y");
-                if ui.add_enabled(self.history.can_redo(&now), redo).clicked() {
-                    self.step(false);
-                }
-                let undo = Tool::icon(Icon::Undo)
-                    .hint("Undo a move, rotation, mirroring or swap", "Ctrl+Z");
-                if ui.add_enabled(self.history.can_undo(&now), undo).clicked() {
-                    self.step(true);
                 }
             });
         });
@@ -1183,12 +1348,18 @@ impl App {
             What::Each => ("Save both", "Save each picture at full resolution"),
             What::One(0) => ("Save A", "Save the picture at full resolution"),
             What::One(_) => ("Save B", "Save the picture at full resolution"),
-            _ => ("Save", "Save this comparison at full resolution"),
+            What::SideBySide => ("Save both", "Save both pictures side by side"),
+            _ => ("Save view", "Save this comparison at full resolution"),
         };
+        let wide = |text| Tool::new(Icon::Save, text).primary().width(ui);
+        let widest = wide("Save both").max(wide("Save view"));
         ui.spacing_mut().item_spacing.x = 2.0;
         let more = Tool::icon(Icon::Down).hint("More ways to save", "");
         let more = ui.add_enabled(self.can_save(What::Each), more);
-        let save = Tool::new(Icon::Save, text).primary().hint(about, "S");
+        let save = Tool::new(Icon::Save, text)
+            .primary()
+            .at_least(widest)
+            .hint(about, "S");
         if ui.add_enabled(self.can_save(usual), save).clicked() {
             actions.push(Action::Save(usual, false));
         }
@@ -1310,57 +1481,64 @@ impl App {
         ui.spacing_mut().item_spacing.x = GROUP;
         ui.columns(2, |columns| {
             for (slot, ui) in columns.iter_mut().enumerate() {
-                ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-                header::show(self, ui, slot, actions);
-                let (viewport, response, painter) = view::viewport(ui);
-                self.viewport = self.viewport.union(viewport);
-                if let (Some(size), Some(texture)) =
-                    (self.size(slot), self.feeds[slot].texture.clone())
-                {
-                    let drags = self.mode != Mode::Measure;
-                    let before = self.zooms[slot];
-                    self.zooms[slot].interact(&response, viewport, size, drags, true);
-                    let zoom = self.zooms[slot];
-                    let canvas = zoom.canvas(viewport, size);
-                    if before.canvas(viewport, size) != canvas || response.double_clicked() {
-                        moved = Some(slot);
-                    }
-                    let corners = view::corners(canvas, |p| p);
-                    view::draw(&painter, &texture, corners, self.orientation(slot), 1.0);
-                    let visible = canvas.intersect(viewport);
-                    self.covered = self.covered.union(visible);
-                    let mm = self
-                        .mm_per_pixel(slot)
-                        .map(|mm| mm * size.x / canvas.width());
-                    self.scale_bar(&painter, visible, egui::Align2::RIGHT_BOTTOM, mm);
-                    let sheet = Sheet {
-                        slot,
-                        area: viewport,
-                        orientation: self.orientation(slot),
-                        place: &|p| canvas.min + p.to_vec2() * canvas.size(),
-                        unplace: &|p| ((p - canvas.min) / canvas.size()).to_pos2(),
-                    };
-                    self.measure(&painter, &response, &[sheet]);
-                    if let Some(since) = self.flash
-                        && crate::toast::flash(&painter, visible, since)
+                let by = self.crossing(ui, slot);
+                ui.with_visual_transform(by, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+                    header::show(self, ui, slot, actions);
+                    let (viewport, response, painter) = view::viewport(ui);
+                    self.viewport = self.viewport.union(viewport);
+                    if let (Some(size), Some(texture)) =
+                        (self.size(slot), self.feeds[slot].texture.clone())
                     {
-                        ui.ctx().request_repaint();
+                        let drags = self.mode != Mode::Measure;
+                        let before = self.zooms[slot];
+                        self.zooms[slot].interact(&response, viewport, size, drags, true);
+                        let zoom = self.zooms[slot];
+                        let canvas = zoom.canvas(viewport, size);
+                        if before.canvas(viewport, size) != canvas || response.double_clicked() {
+                            moved = Some(slot);
+                        }
+                        let corners = view::corners(canvas, |p| p);
+                        view::draw(&painter, &texture, corners, self.orientation(slot), 1.0);
+                        let visible = canvas.intersect(viewport);
+                        self.covered = self.covered.union(visible);
+                        let mm = self
+                            .mm_per_pixel(slot)
+                            .map(|mm| mm * size.x / canvas.width());
+                        self.scale_bar(&painter, visible, egui::Align2::RIGHT_BOTTOM, mm);
+                        let sheet = Sheet {
+                            slot,
+                            area: viewport,
+                            orientation: self.orientation(slot),
+                            place: &|p| canvas.min + p.to_vec2() * canvas.size(),
+                            unplace: &|p| ((p - canvas.min) / canvas.size()).to_pos2(),
+                        };
+                        self.measure(&painter, &response, &[sheet]);
+                        if let Some(since) = self.flash
+                            && crate::toast::flash(&painter, visible, since)
+                        {
+                            ui.ctx().request_repaint();
+                        }
+                        if let Some(frozen) = self.frozen_note(slot) {
+                            let at = visible.left_top() + vec2(INSET, INSET);
+                            view::pill(&painter, at, egui::Align2::LEFT_TOP, frozen);
+                        }
+                        if zoom.factor > 1.01 {
+                            let text = format!("{:.1}×", zoom.factor);
+                            let at = viewport.right_top() + vec2(-INSET, INSET);
+                            view::pill(&painter, at, egui::Align2::RIGHT_TOP, &text);
+                        }
+                        if self.mode == Mode::Measure {
+                            response.on_hover_cursor(CursorIcon::Crosshair);
+                        } else if zoom.factor > 1.01 {
+                            response.on_hover_cursor(CursorIcon::Grab);
+                        }
+                    } else {
+                        self.covered = self.covered.union(viewport.shrink2(vec2(0.0, 80.0)));
+                        header::placeholder(self, &painter, viewport, slot);
                     }
-                    if zoom.factor > 1.01 {
-                        let text = format!("{:.1}×", zoom.factor);
-                        let at = viewport.right_top() + vec2(-INSET, INSET);
-                        view::pill(&painter, at, egui::Align2::RIGHT_TOP, &text);
-                    }
-                    if self.mode == Mode::Measure {
-                        response.on_hover_cursor(CursorIcon::Crosshair);
-                    } else if zoom.factor > 1.01 {
-                        response.on_hover_cursor(CursorIcon::Grab);
-                    }
-                } else {
-                    self.covered = self.covered.union(viewport.shrink2(vec2(0.0, 80.0)));
-                    header::placeholder(self, &painter, viewport, slot);
-                }
-                view::edge(&painter, viewport, slot);
+                    view::edge(&painter, viewport, slot);
+                });
             }
         });
         if let Some(slot) = moved
@@ -1379,59 +1557,138 @@ impl App {
                 .pivot(egui::Align2::CENTER_BOTTOM)
                 .fixed_pos(bottom)
         };
-        let adjusts = self.mode == Mode::Adjust && self.settings.tab == Tab::Compare;
-        let has_panel = adjusts || self.mode == Mode::Measure || self.search.is_some();
-        if self.search.is_some() {
-            panel("search").show(ctx, |ui| {
+        let shown = if self.search.is_some() {
+            Some(panel("search").show(ctx, |ui| {
                 theme::floating().show(ui, |ui| self.search_panel(ui));
-            });
+            }))
         } else if self.mode == Mode::Measure {
-            panel("measure").show(ctx, |ui| {
+            Some(panel("measure").show(ctx, |ui| {
                 theme::floating().show(ui, |ui| self.measure_panel(ui));
-            });
-        } else if adjusts {
-            panel("adjust").show(ctx, |ui| {
+            }))
+        } else if self.mode == Mode::Adjust && self.settings.tab == Tab::Compare {
+            Some(panel("adjust").show(ctx, |ui| {
                 theme::floating().show(ui, |ui| self.adjust_panel(ui));
-            });
-        }
-        for reply in self.toasts.show(ctx, &self.spot(has_panel)) {
-            self.reply(reply, ctx);
+            }))
+        } else {
+            None
+        };
+        self.panel = shown.map(|s| s.response.rect);
+        if let Some(spot) = self.spot() {
+            for reply in self.toasts.float(ctx, &spot) {
+                self.reply(reply, ctx);
+            }
         }
     }
 
-    /// Where a message covers the least of the pictures.
-    fn spot(&self, has_panel: bool) -> Spot {
+    /// Where a message covers nothing of the pictures. If there is no such
+    /// place, it goes into the line at the bottom of the window.
+    fn spot(&self) -> Option<Spot> {
         let (area, picture) = (self.viewport, self.covered);
         let beside = area.max.x - picture.max.x;
-        if self.settings.tab == Tab::Compare && beside >= 250.0 {
-            return Spot {
-                at: area.right_bottom() - vec2(INSET, INSET),
+        if self.settings.tab == Tab::Compare && beside >= 190.0 {
+            let width = (beside - 2.0 * INSET).min(340.0);
+            let mut at = area.right_bottom() - vec2(INSET, INSET);
+            if let Some(panel) = self.panel
+                && panel.max.x + INSET > at.x - width
+            {
+                at.y = panel.min.y - INSET;
+            }
+            return Some(Spot {
+                at,
                 pivot: egui::Align2::RIGHT_BOTTOM,
-                width: (beside - 2.0 * INSET).min(340.0),
-                narrow: true,
-            };
+                width,
+                form: Form::Card,
+            });
         }
-        const ENOUGH: f32 = 68.0;
-        let (above, below) = (picture.min.y - area.min.y, area.max.y - picture.max.y);
-        let y = if below >= ENOUGH && !has_panel {
-            area.max.y - below / 2.0
-        } else if above >= ENOUGH {
-            area.min.y + above / 2.0
-        } else {
-            area.min.y + INSET + 32.0
+        let above = (picture.min.y - area.min.y, area.min.y);
+        let below = match self.panel {
+            None => (area.max.y - picture.max.y, picture.max.y),
+            Some(_) => (0.0, 0.0),
         };
-        Spot {
-            at: pos2(area.center().x, y),
-            pivot: egui::Align2::CENTER_CENTER,
-            width: (area.width() - 2.0 * INSET).min(680.0),
-            narrow: false,
+        let floats = |y: f32, form: Form| {
+            Some(Spot {
+                at: pos2(area.center().x, y),
+                pivot: egui::Align2::CENTER_CENTER,
+                width: (area.width() - 2.0 * INSET).min(if form == Form::Line {
+                    1200.0
+                } else {
+                    680.0
+                }),
+                form,
+            })
+        };
+        for (form, high) in [(Form::Wide, 74.0), (Form::Line, 48.0)] {
+            for (room, from) in [below, above] {
+                if room >= high {
+                    return floats(from + room / 2.0, form);
+                }
+            }
+        }
+        if self.short {
+            // Without that line, below what is written along the top.
+            return floats(area.min.y + INSET + 28.0 + GAP + 20.0, Form::Line);
+        }
+        None
+    }
+
+    /// While a file is dragged over the window: where it can go.
+    fn drop_zones(&self, ctx: &Context) {
+        if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+            return;
+        }
+        // The pointer moves without telling the window.
+        ctx.request_repaint_after(Duration::from_millis(30));
+        let target = drop_slot(ctx);
+        let layer = egui::LayerId::new(egui::Order::Foreground, "drop".into());
+        let painter = ctx.layer_painter(layer);
+        let [left, right] = {
+            let (a, b) = self.viewport.split_left_right_at_fraction(0.5);
+            [a.with_max_x(a.max.x - GAP), b.with_min_x(b.min.x + GAP)]
+        };
+        painter.rect_filled(self.viewport, 0.0, colors().panel.gamma_multiply(0.93));
+        for (slot, zone) in [left, right].into_iter().enumerate() {
+            let over = target == slot;
+            let color = theme::COLORS[slot];
+            painter.rect_filled(
+                zone,
+                9.0,
+                color.gamma_multiply(if over { 0.22 } else { 0.05 }),
+            );
+            let line = if over { color } else { colors().line };
+            let line = egui::Stroke::new(if over { 3.0_f32 } else { 1.0 }, line);
+            painter.rect_stroke(zone, 9.0, line, egui::StrokeKind::Inside);
+            let middle = zone.center();
+            let mark = Rect::from_center_size(middle - vec2(0.0, 24.0), vec2(44.0, 44.0));
+            theme::badge(&painter, mark, slot);
+            let text = format!("Show as {}", LETTERS[slot]);
+            let at = middle + vec2(0.0, 12.0);
+            let font = theme::strong(16.0);
+            painter.text(at, egui::Align2::CENTER_TOP, text, font, colors().bold);
         }
     }
 }
 
+/// Whether a file that is being dragged is over the half of A or of B.
+fn drop_slot(ctx: &Context) -> usize {
+    let scale = ctx.pixels_per_point();
+    let window = ctx.input(|i| i.viewport().inner_rect);
+    let at = match (cursor_on_screen(), window) {
+        (Some(at), Some(window)) => Some((at / scale - window.min.to_vec2()).to_pos2()),
+        _ => ctx.input(|i| i.pointer.latest_pos()),
+    };
+    at.is_none_or(|at| at.x > ctx.screen_rect().center().x) as usize
+}
+
+/// Windows does not report the pointer to the window during a drag.
+fn cursor_on_screen() -> Option<Vec2> {
+    let mut at = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }.ok()?;
+    Some(vec2(at.x as f32, at.y as f32))
+}
+
 fn load_file(slot: usize, path: PathBuf) -> News {
     match picture::load(&path) {
-        Ok(image) => News::Opened(slot, path, image),
+        Ok((image, notes)) => News::Opened(slot, path, image, notes),
         Err(e) => News::Failed("The picture could not be opened", format!("{e:#}")),
     }
 }
@@ -1486,12 +1743,18 @@ pub fn menu_item(ui: &mut Ui, text: &str, key: &str, ticked: bool, enabled: bool
         let at = pos2(rect.min.x + 14.0, rect.center().y);
         Icon::Check.paint(painter, at, 12.0, colors().bold);
     }
-    let left = pos2(rect.min.x + 28.0, rect.center().y);
     let font = egui::FontId::proportional(14.0);
-    painter.text(left, egui::Align2::LEFT_CENTER, text, font, color);
-    let right = pos2(rect.max.x - 8.0, rect.center().y);
+    let label = painter.layout_no_wrap(text.into(), font, color);
+    let top = (rect.center().y - label.size().y / 2.0).floor();
+    let base = top + theme::baseline(&label);
+    painter.galley(pos2(rect.min.x + 28.0, top), label, color);
     let font = egui::FontId::proportional(12.0);
-    painter.text(right, egui::Align2::RIGHT_CENTER, key, font, colors().weak);
+    let key = painter.layout_no_wrap(key.into(), font, colors().weak);
+    let at = pos2(
+        rect.max.x - 8.0 - key.size().x,
+        base - theme::baseline(&key),
+    );
+    painter.galley(at, key, colors().weak);
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, ticked, text)
     });
@@ -1503,7 +1766,7 @@ impl eframe::App for App {
         self.refresh(ctx);
         let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
         if let Some(path) = dropped {
-            let _ = self.news.0.send(load_file(1, path));
+            let _ = self.news.0.send(load_file(drop_slot(ctx), path));
         }
         self.shortcuts(ctx);
         self.short = ctx.screen_rect().height() < 640.0;
@@ -1520,7 +1783,20 @@ impl eframe::App for App {
         if !self.short {
             TopBottomPanel::bottom("footer")
                 .frame(bar(7))
-                .show(ctx, |ui| self.footer(ui));
+                .show(ctx, |ui| {
+                    let replies = match self.spot() {
+                        None => self.toasts.fill(ui),
+                        Some(_) => None,
+                    };
+                    match replies {
+                        Some(replies) => {
+                            for reply in replies {
+                                self.reply(reply, ctx);
+                            }
+                        }
+                        None => self.footer(ui),
+                    }
+                });
         }
         if self.settings.tab == Tab::Compare {
             TopBottomPanel::bottom("compare")
@@ -1541,12 +1817,14 @@ impl eframe::App for App {
             })
             .inner;
         self.overlays(ctx, area);
+        self.drop_zones(ctx);
         if self.help {
             self.help = help::show(ctx);
         }
         for action in actions {
             self.apply(action, ctx);
         }
+        self.typing = ctx.wants_keyboard_input();
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

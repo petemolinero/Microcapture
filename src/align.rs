@@ -54,6 +54,8 @@ pub enum Quality {
     Pattern,
     /// Similar shapes coincide, such as two people's writing of one word.
     Shape,
+    /// Much of the picked color stays without a counterpart.
+    Partly,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1249,7 +1251,15 @@ pub fn align(
             advance(5);
             plane
         });
-        choose(candidates(&a, &b, start))
+        let mut found = choose(candidates(&a, &b, start))?;
+        if color.is_some() {
+            match meeting(&a, &b, found.alignment) {
+                m if m < 0.2 => return None,
+                m if m < 0.45 => found.quality = Quality::Partly,
+                _ => {}
+            }
+        }
+        Some(found)
     };
     let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(search));
     WATCHED.set(Arc::default());
@@ -1274,6 +1284,40 @@ pub fn matches(image: &ColorImage, wanted: [u8; 3], tint: Color32) -> ColorImage
         *pixel = tint.gamma_multiply(like / 255.0);
     }
     mask
+}
+
+/// How well the parts with the wanted color meet once B is in place: 1 if all
+/// do, and 0 if no more than by chance. The planes hold the likeness to it.
+fn meeting(a: &Plane, b: &Plane, alignment: Alignment) -> f32 {
+    let (a_size, b_size) = (a.size(), b.size());
+    let small = |p: &Plane| p.resized(p.size() * (240.0 / p.size().max_elem()).min(1.0));
+    let (a, b) = (small(a), small(b));
+    let (mut on_a, mut on_b, mut both) = (Vec::new(), Vec::new(), Vec::new());
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let p = (vec2(x as f32, y as f32) + Vec2::splat(0.5)) / a.size();
+            let q = alignment.unplace(p.to_pos2(), b_size, a_size);
+            let inside = (0.0..1.0).contains(&q.x) && (0.0..1.0).contains(&q.y);
+            let at = (q.y * b.h as f32) as usize * b.w + (q.x * b.w as f32) as usize;
+            let mark = |v: f32| if inside && v > 127.0 { 1.0f32 } else { 0.0 };
+            on_a.push(mark(a.value[y * a.w + x]));
+            on_b.push(mark(if inside { b.value[at] } else { 0.0 }));
+            both.push(if inside { 1.0f32 } else { 0.0 });
+        }
+    }
+    // Hand-drawn lines never coincide exactly, so close by counts.
+    let near = |marks: &[f32]| blur(marks, a.w, a.h, 2);
+    let area = both.iter().sum::<f32>().max(1.0);
+    let part = |marks: &[f32], others: &[f32]| {
+        let others = near(others);
+        let close = |i: usize| both[i] > 0.0 && others[i] > 0.01;
+        let all = marks.iter().sum::<f32>();
+        let hit = (0..marks.len()).filter(|i| marks[*i] > 0.0 && close(*i));
+        let chance = (0..marks.len()).filter(|i| close(*i)).count() as f32 / area;
+        let hit = hit.count() as f32 / all.max(1.0);
+        ((hit - chance) / (1.0 - chance).max(0.05)).max(0.0)
+    };
+    part(&on_a, &on_b).min(part(&on_b, &on_a))
 }
 
 fn choose(found: Vec<Found>) -> Option<Found> {
@@ -1630,6 +1674,10 @@ mod tests {
         }
         let chosen = choose(found.clone());
         eprintln!("chosen {chosen:?}");
+        if let (Some(found), Some(_)) = (chosen, wanted_color()) {
+            let [a, b] = [&a, &b].map(|i| Plane::new(i, up, wanted_color()));
+            eprintln!("meeting {:.2}", meeting(&a, &b, found.alignment));
+        }
         if let Ok(path) = std::env::var("ALIGN_OUT") {
             let mix = crate::picture::Mix::Blend(0.5);
             let image = crate::picture::combined(

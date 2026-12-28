@@ -317,14 +317,43 @@ pub fn thumbnail(image: &ColorImage, longest: f32) -> ColorImage {
     })
 }
 
-pub fn load(path: &Path) -> Result<ColorImage> {
+/// What a saved picture says about itself, so it can be opened again as it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Notes {
+    /// What its whole width shows, in millimeters.
+    pub wide_mm: Option<f32>,
+    /// How high it is without the caption below it.
+    pub height: Option<usize>,
+}
+
+const WIDE: &str = "Microcapture width in mm";
+const HIGH: &str = "Microcapture height without caption";
+
+fn notes(path: &Path) -> Option<Notes> {
+    let file = std::io::BufReader::new(File::open(path).ok()?);
+    let reader = png::Decoder::new(file).read_info().ok()?;
+    let texts = &reader.info().uncompressed_latin1_text;
+    let find = |key: &str| Some(texts.iter().find(|t| t.keyword == key)?.text.clone());
+    Some(Notes {
+        wide_mm: find(WIDE)
+            .and_then(|t| t.parse().ok())
+            .filter(|mm: &f32| mm.is_finite() && *mm > 0.0),
+        height: find(HIGH).and_then(|t| t.parse().ok()),
+    })
+}
+
+/// Opens a picture, without its caption if it has one.
+pub fn load(path: &Path) -> Result<(ColorImage, Notes)> {
     let image = image::ImageReader::open(path)?
         .with_guessed_format()?
         .decode()?
         .into_rgb8();
-    let size = [image.width() as usize, image.height() as usize];
+    let mut size = [image.width() as usize, image.height() as usize];
     anyhow::ensure!(size[0] >= 16 && size[1] >= 16, "The picture is too small");
-    Ok(ColorImage::from_rgb(size, &image))
+    let notes = notes(path).unwrap_or_default();
+    size[1] = notes.height.map_or(size[1], |h| h.clamp(16, size[1]));
+    let pixels = &image.as_raw()[..size[0] * size[1] * 3];
+    Ok((ColorImage::from_rgb(size, pixels), notes))
 }
 
 pub fn folder() -> PathBuf {
@@ -351,9 +380,12 @@ pub fn date() -> String {
 /// Each part is kept short on its own, so the last one is never lost.
 pub fn file_name(parts: &[String]) -> String {
     let t = unsafe { GetLocalTime() };
+    // Windows programs get into trouble with paths beyond 260 letters.
+    let most = if parts.len() > 2 { 60 } else { 80 };
     let tidy = |part: &String| {
-        let plain = |c: char| if c.is_alphanumeric() { c } else { '-' };
-        let part: String = part.chars().map(plain).take(40).collect();
+        let words = part.split(|c: char| !c.is_alphanumeric());
+        let words: Vec<_> = words.filter(|w| !w.is_empty()).collect();
+        let part: String = words.join("-").chars().take(most).collect();
         part.trim_matches('-').to_owned()
     };
     let label = parts.iter().map(tidy).collect::<Vec<_>>().join("_");
@@ -389,13 +421,24 @@ pub fn title(stem: &str) -> String {
     )
 }
 
+#[cfg(test)]
 pub fn save(image: &ColorImage, path: &Path) -> Result<()> {
+    save_with(image, path, Notes::default())
+}
+
+pub fn save_with(image: &ColorImage, path: &Path, notes: Notes) -> Result<()> {
     fs::create_dir_all(path.parent().context("No folder for pictures")?)?;
     let file = File::create_new(path)?;
     let [w, h] = image.size.map(|n| n as u32);
     let mut encoder = png::Encoder::new(BufWriter::new(file), w, h);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
+    if let Some(mm) = notes.wide_mm {
+        encoder.add_text_chunk(WIDE.into(), mm.to_string())?;
+    }
+    if let Some(height) = notes.height {
+        encoder.add_text_chunk(HIGH.into(), height.to_string())?;
+    }
     let mut writer = encoder.write_header()?;
     let rgb: Vec<u8> = image
         .pixels
@@ -420,7 +463,8 @@ mod tests {
         assert_eq!(title("holiday_photo_3"), "holiday_photo_3");
         assert_eq!(title("note"), "note");
         let name = file_name(&["Compare".into(), "a/b?".into(), "x".repeat(99)]);
-        assert!(name.ends_with(&format!("_Compare_a-b_{}.png", "x".repeat(40))));
+        assert!(!file_name(&["a -- b".into()]).contains("--"));
+        assert!(name.ends_with(&format!("_Compare_a-b_{}.png", "x".repeat(60))));
     }
 
     fn picture(size: [usize; 2], values: &[u8]) -> ColorImage {
@@ -581,5 +625,20 @@ mod tests {
         reader.next_frame(&mut bytes).unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!(bytes, [7, 7, 7, 9, 9, 9]);
+    }
+
+    #[test]
+    fn opens_its_own_pictures_without_the_caption() {
+        let path = std::env::temp_dir().join(file_name(&["notes".into()]));
+        let told = Notes {
+            wide_mm: Some(2.5),
+            height: Some(20),
+        };
+        let image = ColorImage::new([16, 30], Color32::RED);
+        save_with(&image, &path, told).unwrap();
+        let (image, notes) = load(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(notes, told);
+        assert_eq!(image.size, [16, 20]);
     }
 }

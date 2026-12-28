@@ -9,7 +9,7 @@ use eframe::egui::{
 use crate::{
     app::{Action, App, GAP, What, menu, menu_item},
     settings::is_file,
-    theme::{COLORS, HEIGHT, Icon, LETTERS, RADIUS, Tool, badge, colors, strong},
+    theme::{self, COLORS, HEIGHT, Icon, LETTERS, RADIUS, Tool, badge, colors, strong},
     view,
 };
 
@@ -21,6 +21,8 @@ fn status(app: &App, slot: usize) -> (&'static str, Color32, bool) {
         ("Not connected", c.weak, false)
     } else if feed.still {
         ("Saved picture", c.weak, false)
+    } else if feed.frozen && feed.error.is_some() {
+        ("Frozen, unplugged", c.warning, true)
     } else if feed.frozen {
         ("Frozen", c.text, true)
     } else if feed.error.is_some() {
@@ -33,9 +35,10 @@ fn status(app: &App, slot: usize) -> (&'static str, Color32, bool) {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui, slot: usize, actions: &mut Vec<Action>) {
-    let row = vec2(ui.available_width(), HEIGHT);
-    let layout = Layout::left_to_right(Align::Center);
-    ui.allocate_ui_with_layout(row, layout, |ui| {
+    theme::row(ui, HEIGHT, |ui| {
+        // Hides the other one while they pass each other.
+        let behind = ui.max_rect().expand2(vec2(0.0, GAP));
+        ui.painter().rect_filled(behind, 0.0, colors().panel);
         ui.spacing_mut().item_spacing.x = GAP;
         let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
         badge(ui.painter(), rect, slot);
@@ -67,7 +70,7 @@ fn name(app: &mut App, ui: &mut Ui, slot: usize) {
     };
     let id = ui.id().with(("name", slot));
     let before = id.with("before");
-    let width = ui.available_width().min(320.0);
+    let width = ui.available_width();
     let ctx = ui.ctx().clone();
     if ctx.memory(|m| m.has_focus(id)) || ctx.data(|d| d.get_temp::<String>(before).is_some()) {
         let field = TextEdit::singleline(&mut app.settings.scope(&device).name)
@@ -76,7 +79,7 @@ fn name(app: &mut App, ui: &mut Ui, slot: usize) {
             .font(strong(15.0))
             .text_color(colors().bold)
             .margin(vec2(6.0, 5.0))
-            .desired_width(width - 12.0);
+            .desired_width(width.min(420.0) - 12.0);
         let field = ui.add(field);
         if field.lost_focus() {
             let old = ctx.data_mut(|d| d.remove_temp::<String>(before));
@@ -182,12 +185,14 @@ fn controls(app: &mut App, ui: &mut Ui, slot: usize, actions: &mut Vec<Action>) 
             actions.push(Action::GoLive(slot));
         }
     } else {
-        let (icon, about) = if feed.frozen {
-            (Icon::Play, "Go back to the live picture")
+        let about = if feed.frozen {
+            "Go back to the live picture"
         } else {
-            (Icon::Pause, "Hold this picture still")
+            "Hold this picture still"
         };
-        let freeze = Tool::icon(icon).selected(feed.frozen).hint(about, "");
+        let freeze = Tool::icon(Icon::Pause)
+            .selected(feed.frozen)
+            .hint(about, "");
         if ui.add_enabled(ready, freeze).clicked() {
             feed.frozen = !feed.frozen;
         }

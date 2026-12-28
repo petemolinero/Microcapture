@@ -63,10 +63,10 @@ const RIGHT: [Group; 3] = [
 
 fn column(ui: &mut Ui, groups: &[Group]) {
     ui.spacing_mut().interact_size.y = 20.0;
-    ui.spacing_mut().item_spacing.y = 5.0;
+    ui.spacing_mut().item_spacing.y = 6.0;
     for (i, (title, keys)) in groups.iter().enumerate() {
         if i > 0 {
-            ui.add_space(12.0);
+            ui.add_space(16.0);
         }
         ui.label(
             RichText::new(*title)
@@ -96,6 +96,8 @@ pub fn show(ctx: &Context) -> bool {
                 .allocate_ui_with_layout(row, left, |ui| {
                     ui.heading("Keyboard and mouse");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // The cross itself ends where the text does.
+                        ui.add_space(-8.0);
                         ui.add(Tool::icon(Icon::Close).hint("Close", "Esc"))
                             .clicked()
                     })
