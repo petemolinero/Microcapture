@@ -23,6 +23,15 @@ belong to the port: a microscope moved to another port appears as a new one.
 | Save both, or the comparison | `S` |
 | Move the divider | Arrow keys |
 | Onion skin on or off | `O` in Compare |
+| Auto-align | `A` in Compare |
+
+**Auto-align** lines B up with A by itself, using the pictures at that moment.
+It handles any turn, sizes from about half to double, and different lighting,
+but not mirror images. It says whether fine detail or only the general pattern
+lined up, and leaves B alone if it finds neither. **Undo** goes back. If it
+misses, move B close by hand and try again: it also searches around there.
+Patterns that repeat or look alike at any turn, such as rings, are the hardest.
+Lining up is not proof that two samples are the same.
 
 **Align B** moves, resizes and turns B so it lines up with A. While it is on,
 dragging and the arrow keys move B instead of the divider.

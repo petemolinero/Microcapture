@@ -3,7 +3,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, Sender, TryRecvError, channel},
     },
     thread,
     time::{Duration, Instant},
@@ -19,6 +19,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    align::{self, Found, Quality},
     camera::Device,
     feed::{Feed, Watcher},
     picture::{self, Alignment, Mix, Orientation},
@@ -105,6 +106,10 @@ enum Action {
     Snapshot(usize),
 }
 
+/// Which cameras are A and B and how they are turned. An alignment only makes
+/// sense for the arrangement it was made for.
+type Arrangement = ([Option<String>; 2], [Orientation; 2]);
+
 pub struct App {
     settings: Settings,
     saved: Settings,
@@ -115,6 +120,10 @@ pub struct App {
     zooms: [Zoom; 2],
     compare_zoom: Zoom,
     aligning: bool,
+    /// An automatic alignment that is still being worked out.
+    search: Option<(Receiver<Option<Found>>, Arrangement)>,
+    /// The alignment to go back to after an automatic one.
+    undo: Option<(Alignment, Arrangement)>,
     mix: Mix,
     message: Option<(Outcome, Instant)>,
     results: (Sender<Outcome>, Receiver<Outcome>),
@@ -156,6 +165,8 @@ impl App {
             zooms: Default::default(),
             compare_zoom: Zoom::default(),
             aligning: false,
+            search: None,
+            undo: None,
             mix: Mix::LeftRight(0.5),
             message: None,
             results: channel(),
@@ -229,6 +240,72 @@ impl App {
         }
     }
 
+    fn arrangement(&self) -> Arrangement {
+        let orientations = [self.orientation(0), self.orientation(1)];
+        (self.settings.slots.clone(), orientations)
+    }
+
+    /// Works out the alignment from the current pictures, in the background.
+    fn auto_align(&mut self, ctx: &Context) {
+        if self.search.is_some() {
+            return;
+        }
+        if let [Some(a), Some(b)] = self.feeds.each_ref().map(|f| f.image.clone()) {
+            let (a_turn, b_turn) = (self.orientation(0), self.orientation(1));
+            let start = self.settings.alignment;
+            let (sender, receiver) = channel();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let _ = sender.send(align::align((&a, a_turn), (&b, b_turn), start));
+                ctx.request_repaint();
+            });
+            self.search = Some((receiver, self.arrangement()));
+        }
+    }
+
+    fn finish_auto_align(&mut self) {
+        let Some((receiver, arrangement)) = &self.search else {
+            return;
+        };
+        let found = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(found) => found,
+            Err(TryRecvError::Disconnected) => {
+                self.search = None;
+                self.notify(Err("Auto-align stopped unexpectedly".into()));
+                return;
+            }
+        };
+        let current = self.arrangement();
+        let changed = *arrangement != current;
+        self.search = None;
+        let message = match found {
+            _ if changed => Err("The view changed during auto-align, so try it again".into()),
+            None => Err(
+                "Auto-align found nothing that lines up, so B was not moved. \
+                 Try moving B close by hand first"
+                    .into(),
+            ),
+            Some(found) => {
+                self.undo = Some((self.settings.alignment, current));
+                self.settings.alignment = found.alignment;
+                let how = format!(
+                    "size {:.1}%, turn {:.1}°",
+                    found.alignment.scale * 100.0,
+                    found.alignment.degrees
+                );
+                Ok(match found.quality {
+                    Quality::Detail => format!("Aligned B to A on fine detail ({how})"),
+                    Quality::Pattern => format!(
+                        "Rough alignment only ({how}). The general pattern lines up, \
+                         but the fine detail only partly, so check it by eye"
+                    ),
+                })
+            }
+        };
+        self.notify(message);
+    }
+
     /// How much of the hidden microscope shows through the split.
     fn onion(&self) -> f32 {
         if self.settings.onion && self.settings.reveal != Reveal::Blend {
@@ -300,6 +377,7 @@ impl App {
         for feed in &mut self.feeds {
             feed.update(ctx);
         }
+        self.finish_auto_align();
         while let Ok(result) = self.results.1.try_recv() {
             self.notify(result);
         }
@@ -343,6 +421,9 @@ impl App {
             self.snapshot(ctx);
         }
         if self.settings.tab == Tab::Compare {
+            if pressed(Key::A) {
+                self.auto_align(ctx);
+            }
             if pressed(Key::O) && self.settings.reveal != Reveal::Blend {
                 self.settings.onion = !self.settings.onion;
             }
@@ -427,7 +508,7 @@ impl App {
                     };
                     let onion = match self.settings.tab {
                         Tab::Live => "",
-                        Tab::Compare => ", O onion skin",
+                        Tab::Compare => ", O onion skin, A auto-align",
                     };
                     ui.add(Label::new(RichText::new(format!(
                         "Scroll to zoom, double-click to reset.  {drag}.  Keys: 1 / 2 tabs, Space freeze, S save, X swap{onion}"
@@ -626,6 +707,29 @@ impl App {
                 }
             }
             ui.separator();
+            let ready = self.search.is_none() && self.feeds.iter().all(|f| f.image.is_some());
+            let text = if self.search.is_some() {
+                "Aligning…"
+            } else {
+                "Auto-align"
+            };
+            if ui
+                .add_enabled(ready, Button::new(text))
+                .on_hover_text("Line B up with A by itself (A). Takes a few seconds")
+                .clicked()
+            {
+                self.auto_align(ui.ctx());
+            }
+            if let Some((before, arrangement)) = self.undo.clone()
+                && arrangement == self.arrangement()
+                && ui
+                    .button("Undo")
+                    .on_hover_text("Go back to the alignment before auto-align")
+                    .clicked()
+            {
+                self.settings.alignment = before;
+                self.undo = None;
+            }
             ui.toggle_value(&mut self.aligning, "Align B")
                 .on_hover_text("Move, resize and turn B until it lines up with A");
             if self.aligning {
