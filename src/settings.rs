@@ -49,6 +49,8 @@ pub struct Settings {
     /// Applied to both pictures; 1 leaves them as they are.
     pub contrast: f32,
     pub alignment: Alignment,
+    /// Auto-align only looks at this color, corrected for the lighting.
+    pub align_color: Option<[u8; 3]>,
 }
 
 impl Default for Settings {
@@ -63,6 +65,7 @@ impl Default for Settings {
             onion_strength: 0.3,
             contrast: 1.0,
             alignment: Alignment::default(),
+            align_color: None,
         }
     }
 }
@@ -171,6 +174,7 @@ mod tests {
         settings.scope(&device("USB Microscope", "x")).name = "Top".into();
         settings.split = 0.25;
         settings.onion = true;
+        settings.align_color = Some([120, 110, 90]);
         let json = serde_json::to_string(&settings).unwrap();
         assert!(serde_json::from_str::<Settings>(&json).unwrap() == settings);
         assert!(serde_json::from_str::<Settings>("{}").unwrap() == Settings::default());

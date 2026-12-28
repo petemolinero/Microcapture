@@ -8,6 +8,11 @@
 //! 3. Polish the best few to a fraction of a pixel.
 //!
 //! Steps 1 and 2 try every shift at once with Fourier transforms.
+//!
+//! Ruled lines or a grid can agree in many wrong places, so a result only
+//! counts if the parts that do not recur within a picture agree as well.
+//! Failing that, similar shapes are lined up, such as two people's writing.
+//! With a color to go by, all of it compares where that color is instead.
 use std::{
     f32::consts::PI,
     sync::{
@@ -46,6 +51,8 @@ pub enum Quality {
     Detail,
     /// The general pattern coincides, but the detail only partly.
     Pattern,
+    /// Similar shapes coincide, such as two people's writing of one word.
+    Shape,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,11 +65,22 @@ pub struct Found {
     pub pattern: f32,
     /// Share of the larger picture's detail that the overlap includes.
     covered: f32,
+    /// `detail` and `covered` when common parts, such as ruled lines, count
+    /// for less.
+    unusual: (f32, f32),
 }
 
 impl Found {
+    /// Whether more than the common parts coincide.
+    fn is_specific(&self) -> bool {
+        self.unusual.0 >= 0.6 * self.detail && self.unusual.1 >= 0.4 * self.covered
+    }
+
     fn rank(&self) -> f32 {
-        trust(self.detail, self.covered)
+        match self.quality {
+            Quality::Shape => self.pattern * self.covered.sqrt(),
+            _ => trust(self.detail, self.covered),
+        }
     }
 }
 
@@ -74,6 +92,8 @@ struct Plane {
     h: usize,
     value: Vec<f32>,
     weight: Vec<f32>,
+    /// How much each part counts, at a low resolution. All the same if absent.
+    rarity: Option<Arc<Plane>>,
 }
 
 /// What gets compared: a vector per pixel, and where it can be trusted.
@@ -118,36 +138,92 @@ fn shrink(size: Vec2, from: Vec2, read: impl Fn(Pos2) -> (f32, f32)) -> Plane {
         h,
         value,
         weight,
+        rarity: None,
     }
 }
 
+/// How bright a white area would be, so that both microscopes agree on colors.
+fn white(image: &ColorImage) -> [f32; 3] {
+    let mut counts = [[0usize; 256]; 3];
+    let pixels = image.pixels.iter().step_by(7);
+    let total = pixels.len();
+    for p in pixels {
+        for (count, v) in counts.iter_mut().zip([p.r(), p.g(), p.b()]) {
+            count[v as usize] += 1;
+        }
+    }
+    counts.map(|count| {
+        let mut seen = 0;
+        let level = count.iter().position(|n| {
+            seen += n;
+            seen * 10 >= total * 9
+        });
+        level.unwrap_or(255).max(20) as f32
+    })
+}
+
+/// `white` becomes this, which leaves room for brighter spots.
+const WHITE: f32 = 230.0;
+
+/// The color around a position in the camera image, corrected for its light.
+pub fn color_at(image: &ColorImage, at: Pos2) -> [u8; 3] {
+    let [w, h] = image.size;
+    let radius = (w.max(h) / 400) as i32;
+    let (x, y) = ((at.x * w as f32) as i32, (at.y * h as f32) as i32);
+    let (mut sum, mut count) = ([0.0; 3], 0.0);
+    for y in (y - radius).max(0)..=(y + radius).min(h as i32 - 1) {
+        for x in (x - radius).max(0)..=(x + radius).min(w as i32 - 1) {
+            let p = image.pixels[y as usize * w + x as usize];
+            for (sum, v) in sum.iter_mut().zip([p.r(), p.g(), p.b()]) {
+                *sum += v as f32;
+            }
+            count += 1.0;
+        }
+    }
+    let white = white(image);
+    [0, 1, 2].map(|i| (sum[i] / f32::max(count, 1.0) * WHITE / white[i]).round() as u8)
+}
+
+/// 255 on the wanted color, falling to 0 well before white.
+fn likeness(color: [f32; 3], wanted: [u8; 3]) -> f32 {
+    let distance = |c: [f32; 3]| {
+        let d = [0, 1, 2].map(|i| (c[i] - wanted[i] as f32).powi(2));
+        d.iter().sum::<f32>().sqrt()
+    };
+    let reach = distance([WHITE; 3]).max(60.0);
+    let t = ((0.55 - distance(color) / reach) / 0.3).clamp(0.0, 1.0);
+    255.0 * t * t * (3.0 - 2.0 * t)
+}
+
 impl Plane {
-    fn new(image: &ColorImage, orientation: Orientation) -> Self {
+    fn new(image: &ColorImage, orientation: Orientation, wanted: Option<[u8; 3]>) -> Self {
         let [w, h] = image.size;
+        let white = white(image);
         let from = orientation.size(image.size);
         let size = from * (BASE / from.max_elem()).min(1.0);
-        let mut plane = shrink(size, from, |p| {
-            let q = orientation.source(p);
-            let x = ((q.x * w as f32) as usize).min(w - 1);
-            let y = ((q.y * h as f32) as usize).min(h - 1);
-            let c = image.pixels[y * w + x];
-            let (r, g, b) = (c.r() as f32, c.g() as f32, c.b() as f32);
-            let glare = r.min(g).min(b) >= 245.0;
-            (0.3 * r + 0.59 * g + 0.11 * b, if glare { 0.0 } else { 1.0 })
-        });
-        // Reflections stay with the camera, not the sample, so they would
-        // mislead the search. A mostly white picture is not glare, though.
-        let kept = plane.weight.iter().sum::<f32>() / plane.weight.len() as f32;
-        if kept < 0.65 {
-            plane = shrink(size, from, |p| {
+        let read = |skip_glare: bool| {
+            shrink(size, from, |p| {
                 let q = orientation.source(p);
                 let x = ((q.x * w as f32) as usize).min(w - 1);
                 let y = ((q.y * h as f32) as usize).min(h - 1);
-                let c = image.pixels[y * w + x];
-                let luma = 0.3 * c.r() as f32 + 0.59 * c.g() as f32 + 0.11 * c.b() as f32;
-                (luma, 1.0)
-            });
+                let p = image.pixels[y * w + x];
+                let c = [p.r(), p.g(), p.b()].map(f32::from);
+                let value = match wanted {
+                    None => 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2],
+                    Some(wanted) => likeness([0, 1, 2].map(|i| c[i] * WHITE / white[i]), wanted),
+                };
+                let glare = skip_glare && c[0].min(c[1]).min(c[2]) >= 245.0;
+                (value, if glare { 0.0 } else { 1.0 })
+            })
+        };
+        // Reflections stay with the camera, not the sample, so they would
+        // mislead the search. A mostly white picture is not glare, though.
+        let mut plane = read(true);
+        let kept = plane.weight.iter().sum::<f32>() / plane.weight.len() as f32;
+        if kept < 0.65 {
+            plane = read(false);
         }
+        plane.rarity = Some(Arc::new(rarity(&plane)));
         plane
     }
 
@@ -156,11 +232,38 @@ impl Plane {
     }
 
     fn resized(&self, size: Vec2) -> Self {
-        shrink(size, self.size(), |p| {
+        let mut plane = shrink(size, self.size(), |p| {
             let x = ((p.x * self.w as f32) as usize).min(self.w - 1);
             let y = ((p.y * self.h as f32) as usize).min(self.h - 1);
             (self.value[y * self.w + x], self.weight[y * self.w + x])
-        })
+        });
+        plane.rarity = self.rarity.clone();
+        plane
+    }
+
+    /// The same picture with every part counting fully.
+    fn unweighted(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            weight: self.weight.clone(),
+            rarity: None,
+            ..*self
+        }
+    }
+
+    /// How much the part at a pixel counts.
+    fn importance(&self, x: usize, y: usize) -> f32 {
+        let Some(map) = &self.rarity else { return 1.0 };
+        let place = |at: usize, of: usize, n: usize| {
+            let v = (at as f32 + 0.5) / of as f32 * n as f32 - 0.5;
+            let v = v.clamp(0.0, (n - 1) as f32);
+            (v as usize, (v as usize + 1).min(n - 1), v.fract())
+        };
+        let (x0, x1, fx) = place(x, self.w, map.w);
+        let (y0, y1, fy) = place(y, self.h, map.h);
+        let row =
+            |y: usize| map.value[y * map.w + x0] * (1.0 - fx) + map.value[y * map.w + x1] * fx;
+        row(y0) * (1.0 - fy) + row(y1) * fy
     }
 
     /// 1 away from glare, 0 on it and within `margin` pixels of it.
@@ -194,7 +297,11 @@ impl Plane {
             .iter()
             .zip(power)
             .zip(&mask)
-            .map(|((v, p), m)| Complex32::new(m * v / (p + FAINT * FAINT).sqrt(), 0.0))
+            .enumerate()
+            .map(|(i, ((v, p), m))| {
+                let v = m * v / (p + FAINT * FAINT).sqrt();
+                Complex32::new(v * self.importance(i % self.w, i / self.w), 0.0)
+            })
             .collect();
         Field {
             w: self.w,
@@ -226,6 +333,16 @@ impl Plane {
     /// The direction of edges and ridges, at a quarter of the resolution.
     /// Doubling the angle makes both sides of a line point the same way.
     fn flow(&self) -> Field {
+        self.directions(5)
+    }
+
+    /// The same with soft outlines, so that two drawings of the same thing
+    /// agree even where their lines are a little apart.
+    fn shape(&self) -> Field {
+        self.directions(20)
+    }
+
+    fn directions(&self, soft: usize) -> Field {
         const FAINT: f32 = 12.0;
         let (w, h) = (self.w, self.h);
         let mask = self.mask(3);
@@ -240,14 +357,16 @@ impl Plane {
                 parts[2][i] = gx * gx + gy * gy;
             }
         }
-        let [re, im, power] = parts.map(|p| blur(&p, w, h, 5));
+        let [re, im, power] = parts.map(|p| blur(&p, w, h, soft));
         let (small_w, small_h) = (w.div_ceil(4), h.div_ceil(4));
         let mut value = Vec::with_capacity(small_w * small_h);
         let mut small_mask = Vec::with_capacity(small_w * small_h);
         for y in 0..small_h {
             for x in 0..small_w {
-                let i = (y * 4 + 2).min(h - 1) * w + (x * 4 + 2).min(w - 1);
-                value.push(Complex32::new(re[i], im[i]) * (mask[i] / (power[i] + FAINT)));
+                let (at_x, at_y) = ((x * 4 + 2).min(w - 1), (y * 4 + 2).min(h - 1));
+                let i = at_y * w + at_x;
+                let part = mask[i] * self.importance(at_x, at_y) / (power[i] + FAINT);
+                value.push(Complex32::new(re[i], im[i]) * part);
                 small_mask.push(mask[i]);
             }
         }
@@ -258,6 +377,88 @@ impl Plane {
             mask: small_mask,
             directions: true,
         }
+    }
+}
+
+/// How unusual each part of the picture is, from `COMMON` to 1.
+///
+/// Ruled lines, grids and weaves look the same in many places. They agree
+/// at many wrong positions, and would outvote the one thing that shows where
+/// the picture belongs. So parts that recur elsewhere count for less.
+fn rarity(plane: &Plane) -> Plane {
+    const LONGEST: f32 = 96.0;
+    const PATCH: usize = 6;
+    // Closer than this, everything resembles itself.
+    const NEAR: i32 = 10;
+    const COMMON: f32 = 0.08;
+    let small = plane.resized(plane.size() * (LONGEST / plane.size().max_elem()));
+    let (w, h) = (small.w, small.h);
+    let detail = small.detail(PATCH);
+    let value: Vec<f32> = detail.value.iter().map(|v| v.re).collect();
+    let power: Vec<f32> = value.iter().map(|v| v * v).collect();
+    let power = blur(&power, w, h, PATCH);
+    let (far_x, far_y) = (w as i32 * 3 / 4, h as i32 * 3 / 4);
+    // The opposite shift compares the same two places.
+    let shifts: Vec<(i32, i32)> = (0..=far_y)
+        .flat_map(|y| (-far_x..=far_x).map(move |x| (x, y)))
+        .filter(|(x, y)| x * x + y * y >= NEAR * NEAR && (*y > 0 || *x > 0))
+        .collect();
+    let rows: Vec<&[(i32, i32)]> = shifts.chunks(256).collect();
+    // The few best likenesses of each place, best first.
+    type Likeness = [f32; 6];
+    let insert = |best: &mut Likeness, mut v: f32| {
+        for b in best {
+            if v > *b {
+                std::mem::swap(b, &mut v);
+            }
+        }
+    };
+    let parts = parallel(&rows, |row| {
+        let mut best = vec![[0.0; 6]; w * h];
+        for &(sx, sy) in *row {
+            let inside = |x: usize, y: usize| {
+                let (x, y) = (x as i32 + sx, y as i32 + sy);
+                (x >= 0 && y >= 0 && x < w as i32 && y < h as i32)
+                    .then(|| y as usize * w + x as usize)
+            };
+            let mut product = vec![0.0; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    if let Some(j) = inside(x, y) {
+                        product[y * w + x] = value[y * w + x] * value[j];
+                    }
+                }
+            }
+            let product = blur(&product, w, h, PATCH);
+            for y in 0..h {
+                for x in 0..w {
+                    if let Some(j) = inside(x, y) {
+                        let i = y * w + x;
+                        let like = product[i] / (power[i] * power[j]).sqrt().max(0.02);
+                        insert(&mut best[i], like);
+                        insert(&mut best[j], like);
+                    }
+                }
+            }
+        }
+        best
+    });
+    let mut best = vec![[0.0; 6]; w * h];
+    for part in parts {
+        for (best, part) in best.iter_mut().zip(part) {
+            part.into_iter().for_each(|v| insert(best, v));
+        }
+    }
+    let value = best.iter().map(|b| {
+        let common = b.iter().sum::<f32>() / b.len() as f32;
+        ((1.0 - common) / 0.4).clamp(COMMON, 1.0)
+    });
+    Plane {
+        w,
+        h,
+        value: value.collect(),
+        weight: vec![1.0; w * h],
+        rarity: None,
     }
 }
 
@@ -492,6 +693,12 @@ impl Matcher {
 /// detail it covers.
 /// Reads every `skip`-th row and column of A.
 fn agreement(a: &Field, b: &Field, b_scale: f32, pose: &Pose, skip: usize) -> (f32, f32) {
+    let (ncc, a_covered, _) = overlap(a, b, b_scale, pose, skip);
+    (ncc, a_covered)
+}
+
+/// Like `agreement`, and also how much of B's detail lies on A, in pixels of A.
+fn overlap(a: &Field, b: &Field, b_scale: f32, pose: &Pose, skip: usize) -> (f32, f32, f32) {
     let back = Rot2::from_angle(pose.degrees.to_radians()).inverse();
     let by = b_scale / pose.scale;
     let from = vec2(a.w as f32, a.h as f32) / 2.0 + pose.shift;
@@ -516,7 +723,7 @@ fn agreement(a: &Field, b: &Field, b_scale: f32, pose: &Pose, skip: usize) -> (f
         }
     }
     let ncc = (product * b.twist(pose.degrees)).re / (a_power * b_power).sqrt().max(1e-6);
-    (ncc, a_power / total.max(1e-6))
+    (ncc, a_power / total.max(1e-6), b_power)
 }
 
 /// Downhill simplex search over shift, turn and size.
@@ -533,7 +740,13 @@ fn polish(start: Pose, steps: [f32; 4], rounds: usize, rate: impl Fn(&Pose) -> f
         start.degrees,
         start.scale.ln(),
     ];
-    let cost = |v: [f32; 4]| (-rate(&pose(v)), v);
+    // Where nothing fits, the size could otherwise run away.
+    let sizes = 0.6 * SMALLEST..=2.5;
+    let cost = |v: [f32; 4]| {
+        let pose = pose(v);
+        let allowed = sizes.contains(&pose.scale);
+        (if allowed { -rate(&pose) } else { 2.0 }, v)
+    };
     let mut points = vec![cost(origin)];
     for i in 0..4 {
         let mut v = origin;
@@ -742,6 +955,52 @@ impl Side<'_> {
         })
     }
 
+    /// Poses where the shapes agree, scored so that neither picture may leave
+    /// much of its shape uncovered. In pixels of the `FLOW` step.
+    fn shapes(&self) -> Vec<Found> {
+        let shape_a = self.a.resized(self.a_size(FLOW * 4.0)).shape();
+        let scales = [1.05f32, 0.95, 0.86, 0.78, 0.71, 0.64, 0.58, 0.52];
+        let shapes = parallel(&scales, |&scale| {
+            let shape = self.b.resized(self.b_size(FLOW * 4.0, scale)).shape();
+            let total: f32 = shape.value.iter().map(|v| v.norm_sqr()).sum();
+            (scale, shape, total)
+        });
+        let matcher = Matcher::new(&shape_a, self.b_size(FLOW, scales[0]) + Vec2::splat(1.0));
+        let tries: Vec<_> = shapes
+            .iter()
+            .flat_map(|(scale, shape, _)| (0..60).map(move |i| (*scale, shape, i as f32 * 6.0)))
+            .collect();
+        let poses = parallel(&tries, |(scale, shape, degrees)| {
+            matcher.best(&shape.turned(*degrees, matcher.side), *scale, *degrees)
+        });
+        let poses = distinct(poses.into_iter().flatten().collect(), 12, (6.0, 12.0, 0.12));
+        parallel(&poses, |&pose| {
+            let (scale, shape, total) = shapes.iter().find(|s| s.0 == pose.scale).unwrap();
+            let rate = |p: &Pose| {
+                let (ncc, a_covered, b_power) = overlap(&shape_a, shape, *scale, p, 1);
+                let b_covered = b_power / (total * (p.scale / scale).powi(2)).max(1e-6);
+                (
+                    ncc,
+                    a_covered.min(b_covered).min(1.0),
+                    (a_covered * b_covered).sqrt().min(1.0),
+                )
+            };
+            let best = polish(pose, [3.0, 3.0, 4.0, 0.06], 60, |p| {
+                let (ncc, _, both) = rate(p);
+                ncc * both.sqrt()
+            });
+            let (pattern, covered, _) = rate(&best);
+            Found {
+                alignment: self.alignment(&best, FLOW),
+                quality: Quality::Shape,
+                detail: 0.0,
+                pattern,
+                covered,
+                unusual: (0.0, 0.0),
+            }
+        })
+    }
+
     /// Poses near `rough` where the detail agrees, in pixels of `POLISH`.
     fn fine(&self, rough: &[Pose]) -> Vec<Pose> {
         if rough.is_empty() {
@@ -782,8 +1041,14 @@ impl Side<'_> {
 struct Finisher<'a> {
     side: &'a Side<'a>,
     detail: Field,
+    /// The same, with common parts counting less.
+    unusual: Field,
+    weighted: &'a Side<'a>,
     flow: Field,
 }
+
+/// Two pictures of the same thing agree at least this well in their detail.
+const SURE: f32 = 0.45;
 
 /// Settled poses this close, in shift, turn and size, are the same.
 const SAME: (f32, f32, f32) = (4.0, 1.0, 0.02);
@@ -791,12 +1056,15 @@ const SAME: (f32, f32, f32) = (4.0, 1.0, 0.02);
 impl<'a> Finisher<'a> {
     const RADIUS: usize = (POLISH / 32.0) as usize;
 
-    fn new(side: &'a Side<'a>) -> Self {
+    fn new(side: &'a Side<'a>, weighted: &'a Side<'a>) -> Self {
         let plane = side.a.resized(side.a_size(POLISH));
+        let unusual = weighted.a.resized(side.a_size(POLISH));
         Self {
             side,
             detail: plane.detail(Self::RADIUS),
             flow: plane.flow(),
+            unusual: unusual.detail(Self::RADIUS),
+            weighted,
         }
     }
 
@@ -850,6 +1118,9 @@ impl<'a> Finisher<'a> {
             let (best, plane) = self.refine(pose, [0.7, 0.7, 0.3, 0.006], 40, 1);
             let detail_b = plane.detail(Self::RADIUS);
             let (detail, covered) = agreement(&self.detail, &detail_b, pose.scale, &best, 1);
+            let size = self.side.b_size(POLISH, pose.scale);
+            let unusual_b = self.weighted.b.resized(size).detail(Self::RADIUS);
+            let unusual = agreement(&self.unusual, &unusual_b, pose.scale, &best, 1);
             let small = Pose {
                 shift: best.shift / 4.0,
                 ..best
@@ -857,7 +1128,7 @@ impl<'a> Finisher<'a> {
             let (pattern, _) = agreement(&self.flow, &plane.flow(), pose.scale, &small, 1);
             Found {
                 alignment: self.side.alignment(&best, POLISH),
-                quality: if detail >= 0.45 && pattern >= 0.82 && covered >= 0.3 {
+                quality: if detail >= SURE && pattern >= 0.82 && covered >= 0.3 {
                     Quality::Detail
                 } else {
                     Quality::Pattern
@@ -865,6 +1136,7 @@ impl<'a> Finisher<'a> {
                 detail,
                 pattern,
                 covered,
+                unusual,
             }
         })
     }
@@ -877,15 +1149,23 @@ fn trust(detail: f32, covered: f32) -> f32 {
 
 /// The best few poses, unranked. Also looks around `start`.
 fn candidates(a: &Plane, b: &Plane, start: Alignment) -> Vec<Found> {
+    let weighted = [Side { a, b }, Side { a: b, b: a }];
+    let (a, b) = (&a.unweighted(), &b.unweighted());
     let sides = [Side { a, b }, Side { a: b, b: a }];
     let starts = [start, start.swapped(b.size(), a.size())];
+    let mut shapes = weighted[0].shapes();
+    shapes.extend(weighted[1].shapes().into_iter().map(|f| Found {
+        alignment: f.alignment.swapped(a.size(), b.size()),
+        ..f
+    }));
+    shapes.sort_by(|x, y| y.rank().total_cmp(&x.rank()));
     let mut rough = shortlist(sides.each_ref().map(Side::rough));
     let settled = [0, 1].map(|i| {
         let start = sides[i].pose(starts[i], FLOW);
         if (SMALLEST..=1.0).contains(&start.scale) {
             rough[i].push(start);
         }
-        let finisher = Finisher::new(&sides[i]);
+        let finisher = Finisher::new(&sides[i], &weighted[i]);
         let poses = finisher.settle(&sides[i].fine(&rough[i]), 45, 2);
         (finisher, poses)
     });
@@ -899,20 +1179,23 @@ fn candidates(a: &Plane, b: &Plane, start: Alignment) -> Vec<Found> {
             f.alignment = f.alignment.swapped(a.size(), b.size());
         }
     }
+    found.extend(shapes.into_iter().take(6));
     found
 }
 
 /// The best alignment, or nothing if the pictures have too little in common.
 /// A `start` that is roughly right helps in difficult cases. Takes a few
-/// seconds.
+/// seconds. With `color`, only parts of about that color count, given as
+/// `color_at` returns it.
 pub fn align(
     a: (&ColorImage, Orientation),
     b: (&ColorImage, Orientation),
     start: Alignment,
+    color: Option<[u8; 3]>,
 ) -> Option<Found> {
     choose(candidates(
-        &Plane::new(a.0, a.1),
-        &Plane::new(b.0, b.1),
+        &Plane::new(a.0, a.1, color),
+        &Plane::new(b.0, b.1, color),
         start,
     ))
 }
@@ -922,13 +1205,18 @@ fn choose(found: Vec<Found>) -> Option<Found> {
     // Unrelated pictures then still disagree on the direction of edges.
     let by_detail = found
         .iter()
-        .filter(|f| f.detail >= 0.25 && f.pattern >= 0.72)
+        .filter(|f| f.detail >= 0.25 && f.pattern >= 0.72 && f.is_specific())
         .max_by(|x, y| x.rank().total_cmp(&y.rank()));
     let by_pattern = found
         .iter()
-        .filter(|f| f.pattern >= 0.72 && f.covered >= 0.25)
+        .filter(|f| f.quality != Quality::Shape && f.pattern >= 0.72 && f.covered >= 0.25)
+        .filter(|f| f.is_specific())
         .max_by(|x, y| x.pattern.total_cmp(&y.pattern));
-    by_detail.or(by_pattern).copied()
+    let by_shape = found
+        .iter()
+        .filter(|f| f.quality == Quality::Shape && f.rank() >= 0.6)
+        .max_by(|x, y| x.rank().total_cmp(&y.rank()));
+    by_detail.or(by_pattern).or(by_shape).copied()
 }
 
 #[cfg(test)]
@@ -1015,9 +1303,9 @@ mod tests {
                     0.8 * look(truth.place(p, b, a)) + 1.3 * p.x
                 }
             });
-            let found =
-                align((&first, up), (&second, up), Alignment::default()).expect("no alignment");
-            if seed == RINGS && found.quality == Quality::Pattern {
+            let found = align((&first, up), (&second, up), Alignment::default(), None)
+                .expect("no alignment");
+            if seed == RINGS && found.quality != Quality::Detail {
                 continue;
             }
             assert_eq!(found.quality, Quality::Detail, "{truth:?} {found:?}");
@@ -1029,6 +1317,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    const INK: [u8; 3] = [110, 95, 70];
+
+    /// A word written on ruled paper; `hand` varies the writing.
+    fn note(hand: u32, place: impl Fn(Pos2) -> Pos2) -> ColorImage {
+        let strokes: [&[[f32; 2]]; 3] = [
+            &[
+                [0.33, 0.24],
+                [0.44, 0.21],
+                [0.47, 0.29],
+                [0.4, 0.35],
+                [0.48, 0.42],
+                [0.44, 0.52],
+                [0.33, 0.5],
+            ],
+            &[
+                [0.57, 0.23],
+                [0.56, 0.34],
+                [0.65, 0.36],
+                [0.67, 0.46],
+                [0.61, 0.53],
+                [0.54, 0.51],
+            ],
+            &[[0.57, 0.22], [0.72, 0.21]],
+        ];
+        let mut n = hand * 7919;
+        let mut wobble = || {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((n >> 16) as f32 / 65535.0 - 0.5) * 0.035
+        };
+        let strokes = strokes.map(|s| {
+            s.iter()
+                .map(|p| vec2(p[0] + wobble(), p[1] + wobble()))
+                .collect::<Vec<_>>()
+        });
+        let (w, h) = (640, 480);
+        let mut image = ColorImage::new([w, h], eframe::egui::Color32::BLACK);
+        for y in 0..h {
+            for x in 0..w {
+                let p = place(pos2(
+                    (x as f32 + 0.5) / w as f32,
+                    (y as f32 + 0.5) / h as f32,
+                ));
+                let p = vec2(p.x, p.y * 0.75);
+                let ink = strokes.iter().flat_map(|s| s.windows(2)).any(|s| {
+                    let along = s[1] - s[0];
+                    let t = ((p - s[0]).dot(along) / along.length_sq()).clamp(0.0, 1.0);
+                    (p - s[0] - along * t).length() < 0.013
+                });
+                let line = (p.y + 0.06).rem_euclid(0.21) < 0.007;
+                let noise = ((x * 7919 + y * 104_729) % 11) as u8;
+                let [r, g, b] = if ink {
+                    INK
+                } else if line {
+                    [80, 120, 180]
+                } else {
+                    [215, 195, 175]
+                };
+                image.pixels[y * w + x] =
+                    eframe::egui::Color32::from_rgb(r + noise, g + noise, b + noise);
+            }
+        }
+        image
+    }
+
+    fn lines_up_writing(by_color: bool) {
+        let size = vec2(640.0, 480.0);
+        let up = Orientation::default();
+        let truth = Alignment {
+            offset: [0.05, -0.1],
+            scale: 0.9,
+            degrees: -64.0,
+        };
+        let first = note(1, |p| p);
+        let second = note(2, |p| truth.place(p, size, size));
+        let color = by_color.then_some(INK.map(|v| v + 8));
+        let found =
+            align((&first, up), (&second, up), Alignment::default(), color).expect("no alignment");
+        // Two people's writing is alike, but not the same.
+        assert_ne!(found.quality, Quality::Detail, "{found:?}");
+        // The writing itself, not the slide along the ruled lines, must fit.
+        for point in [vec2(0.4, 0.37), vec2(0.62, 0.37)] {
+            let on_a = pos2(point.x, point.y / 0.75);
+            let on_b = truth.swapped(size, size).place(on_a, size, size);
+            let miss = (found.alignment.place(on_b, size, size) - on_a) * vec2(1.0, 0.75);
+            assert!(miss.length() < 0.04, "off by {miss:?}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn lines_up_writing_rather_than_ruled_lines() {
+        lines_up_writing(false);
+    }
+
+    #[test]
+    fn lines_up_what_has_the_picked_color() {
+        lines_up_writing(true);
     }
 
     #[test]
@@ -1045,9 +1431,58 @@ mod tests {
             (scene(7), blank()),
             (blank(), blank()),
         ] {
-            let found = align((&a, up), (&b, up), Alignment::default());
+            let found = align((&a, up), (&b, up), Alignment::default(), None);
             assert!(found.is_none(), "{found:?}");
         }
+    }
+
+    fn wanted_color() -> Option<[u8; 3]> {
+        let text = std::env::var("ALIGN_COLOR").ok()?;
+        Some(serde_json::from_str(&text).unwrap())
+    }
+
+    /// Shows which parts of ALIGN_A count, in ALIGN_OUT.
+    #[test]
+    #[ignore = "needs a picture named in ALIGN_A"]
+    fn show_rarity() {
+        let bytes = std::fs::read(std::env::var("ALIGN_A").unwrap()).unwrap();
+        let image = image::load_from_memory(&bytes).unwrap().into_rgb8();
+        let image = ColorImage::from_rgb([image.width() as usize, image.height() as usize], &image);
+        let color = wanted_color();
+        let plane = Plane::new(&image, Orientation::default(), color);
+        if color.is_some() {
+            let gray: Vec<u8> = plane.value.iter().map(|v| *v as u8).collect();
+            let out = ColorImage::from_gray([plane.w, plane.h], &gray);
+            let path = std::env::var("ALIGN_OUT").unwrap() + ".color.png";
+            crate::picture::save(&out, std::path::Path::new(&path)).unwrap();
+        }
+        let rare = rarity(&plane);
+        let gray: Vec<u8> = rare.value.iter().map(|v| (v * 255.0) as u8).collect();
+        let out = ColorImage::from_gray([rare.w, rare.h], &gray);
+        let path = std::env::var("ALIGN_OUT").unwrap();
+        let _ = std::fs::remove_file(&path);
+        crate::picture::save(&out, std::path::Path::new(&path)).unwrap();
+    }
+
+    /// Saves ALIGN_A and ALIGN_B placed at ALIGN_START.
+    #[test]
+    #[ignore = "needs pictures named in ALIGN_A and ALIGN_B"]
+    fn show_start() {
+        let load = |name: &str| {
+            let bytes = std::fs::read(std::env::var(name).unwrap()).unwrap();
+            let image = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            ColorImage::from_rgb([image.width() as usize, image.height() as usize], &image)
+        };
+        let (a, b) = (load("ALIGN_A"), load("ALIGN_B"));
+        let up = Orientation::default();
+        let at = serde_json::from_str(&std::env::var("ALIGN_START").unwrap()).unwrap();
+        let mix = crate::picture::Mix::Blend(0.5);
+        let image = crate::picture::combined((&a, up), (&b, up), at, mix, 0.0);
+        crate::picture::save(
+            &image,
+            std::path::Path::new(&std::env::var("ALIGN_OUT").unwrap()),
+        )
+        .unwrap();
     }
 
     /// Prints the candidates for ALIGN_A and ALIGN_B, and saves the overlay.
@@ -1064,20 +1499,39 @@ mod tests {
         let start = std::time::Instant::now();
         let start_at = std::env::var("ALIGN_START")
             .map_or(Alignment::default(), |s| serde_json::from_str(&s).unwrap());
-        let mut found = candidates(&Plane::new(&a, up), &Plane::new(&b, up), start_at);
+        let mut found = candidates(
+            &Plane::new(&a, up, wanted_color()),
+            &Plane::new(&b, up, wanted_color()),
+            start_at,
+        );
         eprintln!("{} candidates in {:?}", found.len(), start.elapsed());
         found.sort_by(|x, y| y.rank().total_cmp(&x.rank()));
         for f in found.iter().take(12) {
             let o = f.alignment;
             eprintln!(
-                "detail {:.3} pattern {:.3} covered {:.2}  x {:+.3} y {:+.3} size {:.3} turn {:+.2}",
-                f.detail, f.pattern, f.covered, o.offset[0], o.offset[1], o.scale, o.degrees
+                "{:?} detail {:.3} pattern {:.3} covered {:.2} unusual {:.2?}  x {:+.3} y {:+.3} size {:.3} turn {:+.2}",
+                f.quality,
+                f.detail,
+                f.pattern,
+                f.covered,
+                f.unusual,
+                o.offset[0],
+                o.offset[1],
+                o.scale,
+                o.degrees
             );
         }
-        eprintln!("chosen {:?}", choose(found.clone()));
+        let chosen = choose(found.clone());
+        eprintln!("chosen {chosen:?}");
         if let Ok(path) = std::env::var("ALIGN_OUT") {
             let mix = crate::picture::Mix::Blend(0.5);
-            let image = crate::picture::combined((&a, up), (&b, up), found[0].alignment, mix, 0.0);
+            let image = crate::picture::combined(
+                (&a, up),
+                (&b, up),
+                chosen.map_or(found[0].alignment, |f| f.alignment),
+                mix,
+                0.0,
+            );
             let _ = std::fs::remove_file(&path);
             crate::picture::save(&image, std::path::Path::new(&path)).unwrap();
         }

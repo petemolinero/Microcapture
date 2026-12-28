@@ -26,12 +26,19 @@ belong to the port: a microscope moved to another port appears as a new one.
 | Move the divider | Arrow keys |
 | Onion skin on or off | `O` in Compare |
 | Auto-align | `A` in Compare |
+| Pick the color to align by | `C` in Compare |
 
 **Auto-align** lines B up with A by itself, using the pictures at that moment.
 It handles any turn, sizes from about half to double, and different lighting,
-but not mirror images. It says whether fine detail or only the general pattern
-lined up, and leaves B alone if it finds neither. **Undo** goes back. If it
-misses, move B close by hand and try again: it also searches around there.
+but not mirror images. It ignores matches that rest only on repeating parts,
+such as ruled lines. It says whether fine detail, the general pattern or only
+similar shapes lined up, and leaves B alone if it finds none. **Undo** goes back.
+If it misses, move B close by hand and try again: it also searches around there.
+
+**Pick color** makes auto-align look only at what has a certain color, for example
+ink and not the lines on the paper. Click it, then click that color in either
+picture. **Any color** goes back to using everything.
+
 Patterns that repeat or look alike at any turn, such as rings, are the hardest.
 Lining up is not proof that two samples are the same.
 

@@ -326,6 +326,20 @@ mod tests {
                                     );
                                 }
                                 n += 1;
+                                // Keeps a late frame, once exposure has settled.
+                                if n == 60
+                                    && let Ok(folder) = std::env::var("CAPTURE_TO")
+                                {
+                                    let name = format!(
+                                        "{}.png",
+                                        scope.link.split('&').nth(3).unwrap_or("scope")
+                                    );
+                                    crate::picture::save(
+                                        &image,
+                                        &std::path::Path::new(&folder).join(name),
+                                    )
+                                    .unwrap();
+                                }
                             }
                             n < 61
                         },

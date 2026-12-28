@@ -81,7 +81,8 @@ impl Alignment {
         pos2(0.5, 0.5) + on_a / a
     }
 
-    fn unplace(self, p: Pos2, b: Vec2, a: Vec2) -> Pos2 {
+    /// The reverse of `place`.
+    pub fn unplace(self, p: Pos2, b: Vec2, a: Vec2) -> Pos2 {
         let on_a = (p - pos2(0.5, 0.5)) * a - Vec2::from(self.offset) * a.x;
         let from_center = self.rotation().inverse() * on_a / (self.scale * fit(b, a));
         pos2(0.5, 0.5) + from_center / b

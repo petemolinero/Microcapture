@@ -120,6 +120,8 @@ pub struct App {
     zooms: [Zoom; 2],
     compare_zoom: Zoom,
     aligning: bool,
+    /// The next click on a picture chooses the color to align by.
+    picking: bool,
     /// An automatic alignment that is still being worked out.
     search: Option<(Receiver<Option<Found>>, Arrangement)>,
     /// The alignment to go back to after an automatic one.
@@ -165,6 +167,7 @@ impl App {
             zooms: Default::default(),
             compare_zoom: Zoom::default(),
             aligning: false,
+            picking: false,
             search: None,
             undo: None,
             mix: Mix::LeftRight(0.5),
@@ -257,10 +260,11 @@ impl App {
         if let [Some(a), Some(b)] = self.feeds.each_ref().map(|f| f.image.clone()) {
             let (a_turn, b_turn) = (self.orientation(0), self.orientation(1));
             let start = self.settings.alignment;
+            let color = self.settings.align_color;
             let (sender, receiver) = channel();
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let _ = sender.send(align::align((&a, a_turn), (&b, b_turn), start));
+                let _ = sender.send(align::align((&a, a_turn), (&b, b_turn), start, color));
                 ctx.request_repaint();
             });
             self.search = Some((receiver, self.arrangement()));
@@ -285,6 +289,11 @@ impl App {
         self.search = None;
         let message = match found {
             _ if changed => Err("The view changed during auto-align, so try it again".into()),
+            None if self.settings.align_color.is_some() => Err(
+                "Auto-align found nothing of that color that lines up, so B was not moved. \
+                 Try another color, or any color"
+                    .into(),
+            ),
             None => Err(
                 "Auto-align found nothing that lines up, so B was not moved. \
                  Try moving B close by hand first"
@@ -300,6 +309,10 @@ impl App {
                 );
                 Ok(match found.quality {
                     Quality::Detail => format!("Aligned B to A on fine detail ({how})"),
+                    Quality::Shape => format!(
+                        "Lined up similar shapes ({how}). They are not identical, \
+                         so check it by eye"
+                    ),
                     Quality::Pattern => format!(
                         "Rough alignment only ({how}). The general pattern lines up, \
                          but the fine detail only partly, so check it by eye"
@@ -312,7 +325,8 @@ impl App {
 
     /// How much of the hidden microscope shows through the split.
     fn onion(&self) -> f32 {
-        if self.settings.onion && self.settings.reveal != Reveal::Blend {
+        // Colors are picked from one picture, so show them unmixed.
+        if self.settings.onion && self.settings.reveal != Reveal::Blend && !self.picking {
             self.settings.onion_strength.clamp(0.0, 1.0)
         } else {
             0.0
@@ -441,6 +455,12 @@ impl App {
             if pressed(Key::A) {
                 self.auto_align(ctx);
             }
+            if pressed(Key::C) {
+                self.picking = !self.picking;
+            }
+            if pressed(Key::Escape) {
+                self.picking = false;
+            }
             if pressed(Key::O) && self.settings.reveal != Reveal::Blend {
                 self.settings.onion = !self.settings.onion;
             }
@@ -532,6 +552,9 @@ impl App {
                 _ => {
                     let drag = match self.settings.tab {
                         Tab::Live => "Drag to pan",
+                        Tab::Compare if self.picking => {
+                            "Click the color to align by in either picture, Esc to cancel"
+                        }
                         Tab::Compare if self.aligning => {
                             "Drag or use arrow keys to move B, right-drag to pan"
                         }
@@ -539,7 +562,7 @@ impl App {
                     };
                     let onion = match self.settings.tab {
                         Tab::Live => "",
-                        Tab::Compare => ", O onion skin, A auto-align",
+                        Tab::Compare => ", O onion skin, A auto-align, C color",
                     };
                     ui.add(Label::new(RichText::new(format!(
                         "Scroll to zoom, double-click to reset.  {drag}.  Keys: 1 / 2 tabs, Space freeze, S save, X swap{onion}"
@@ -756,6 +779,7 @@ impl App {
             {
                 self.auto_align(ui.ctx());
             }
+            self.color_choice(ui);
             if let Some((before, arrangement)) = self.undo.clone()
                 && arrangement == self.arrangement()
                 && ui
@@ -799,6 +823,58 @@ impl App {
         });
     }
 
+    /// Shows and changes which color auto-align goes by.
+    fn color_choice(&mut self, ui: &mut Ui) {
+        let hint = "Align only what has a certain color, such as the ink and not the \
+                    lines on the paper. Click here, then click that color in either picture (C)";
+        let Some([r, g, b]) = self.settings.align_color else {
+            ui.toggle_value(&mut self.picking, "Pick color")
+                .on_hover_text(hint);
+            return;
+        };
+        let swatch = Button::new("    ")
+            .fill(Color32::from_rgb(r, g, b))
+            .stroke((
+                2.0,
+                if self.picking {
+                    Color32::WHITE
+                } else {
+                    Color32::GRAY
+                },
+            ));
+        if ui
+            .add(swatch)
+            .on_hover_text("Auto-align goes by this color. Click to pick another (C)")
+            .clicked()
+        {
+            self.picking = !self.picking;
+        }
+        if ui
+            .button("Any color")
+            .on_hover_text("Let auto-align use everything again")
+            .clicked()
+        {
+            self.settings.align_color = None;
+            self.picking = false;
+        }
+    }
+
+    /// The color under the pointer in one picture. `on_a` is relative to A.
+    fn color_under(&self, slot: usize, on_a: Pos2) -> Option<[u8; 3]> {
+        let image = self.feeds[slot].image.as_ref()?;
+        let p = match slot {
+            0 => on_a,
+            _ => {
+                let a_size = self.size(0).or(self.size(1))?;
+                let alignment = self.settings.alignment;
+                alignment.unplace(on_a, self.size(1)?, a_size)
+            }
+        };
+        WHOLE
+            .contains(p)
+            .then(|| align::color_at(image, self.orientation(slot).source(p)))
+    }
+
     fn compare(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         // A wider gap keeps the two sets of controls visibly apart.
         let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 20.0);
@@ -815,14 +891,19 @@ impl App {
 
         let a_size = self.size(0).or(self.size(1)).unwrap_or(vec2(4.0, 3.0));
         let b_size = self.size(1).unwrap_or(a_size);
-        let reveal = self.settings.reveal;
+        let mut reveal = self.settings.reveal;
+        if self.picking && reveal == Reveal::Blend {
+            reveal = Reveal::LeftRight;
+        }
         let pans = reveal == Reveal::Blend && !self.aligning;
         self.compare_zoom
             .interact(&response, viewport, a_size, pans);
         let canvas = self.compare_zoom.canvas(viewport, a_size);
         // The slider spans what is visible, so it stays in reach when zoomed.
         let visible = canvas.intersect(viewport);
-        if self.aligning {
+        if self.picking {
+            // Handled below, once it is known which picture is where.
+        } else if self.aligning {
             if response.dragged_by(PointerButton::Primary) {
                 let moved = response.drag_delta() / canvas.width();
                 self.settings.alignment.offset[0] += moved.x;
@@ -895,6 +976,23 @@ impl App {
             }
         }
 
+        if self.picking
+            && let Some(pointer) = response.hover_pos()
+        {
+            let slot = b_area.contains(pointer) as usize;
+            let on_a = ((pointer - canvas.min) / canvas.size()).to_pos2();
+            if let Some(color) = self.color_under(slot, on_a) {
+                let [r, g, b] = color;
+                let at = pointer + vec2(26.0, -26.0);
+                painter.circle(at, 16.0, Color32::from_rgb(r, g, b), (3.0, Color32::WHITE));
+                if response.clicked() {
+                    self.settings.align_color = Some(color);
+                    self.picking = false;
+                    self.auto_align(ui.ctx());
+                }
+            }
+        }
+
         let b_corner = match reveal {
             Reveal::TopBottom => Align2::LEFT_BOTTOM,
             _ => Align2::RIGHT_TOP,
@@ -920,6 +1018,7 @@ impl App {
             divider(&painter, visible, line, reveal, self.order());
         }
         response.on_hover_cursor(match reveal {
+            _ if self.picking => CursorIcon::Crosshair,
             _ if self.aligning => CursorIcon::Move,
             Reveal::LeftRight => CursorIcon::ResizeHorizontal,
             Reveal::TopBottom => CursorIcon::ResizeVertical,
