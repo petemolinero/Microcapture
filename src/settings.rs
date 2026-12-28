@@ -1,0 +1,168 @@
+//! Choices remembered between runs, stored as JSON in the user's AppData.
+use std::{collections::BTreeMap, fs, path::PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    camera::Device,
+    picture::{Alignment, Orientation},
+};
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scope {
+    pub name: String,
+    pub orientation: Orientation,
+    pub size: Option<[usize; 2]>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Tab {
+    #[default]
+    Live,
+    Compare,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Reveal {
+    #[default]
+    LeftRight,
+    TopBottom,
+    Blend,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Names and orientation belong to a device, so they follow it on a swap.
+    pub scopes: BTreeMap<String, Scope>,
+    /// The Windows device link shown as A and as B.
+    pub slots: [Option<String>; 2],
+    pub tab: Tab,
+    pub reveal: Reveal,
+    pub split: f32,
+    pub alignment: Alignment,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            scopes: BTreeMap::new(),
+            slots: [None, None],
+            tab: Tab::Live,
+            reveal: Reveal::LeftRight,
+            split: 0.5,
+            alignment: Alignment::default(),
+        }
+    }
+}
+
+fn path() -> Option<PathBuf> {
+    Some(
+        dirs::config_dir()?
+            .join("Microcapture")
+            .join("settings.json"),
+    )
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        path()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = path().context("No settings folder")?;
+        fs::create_dir_all(path.parent().unwrap())?;
+        // Replace the file in one step so a crash cannot leave half of it.
+        let temporary = path.with_extension("tmp");
+        fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(temporary, path)?;
+        Ok(())
+    }
+
+    pub fn scope(&mut self, device: &Device) -> &mut Scope {
+        self.scopes
+            .entry(device.link.clone())
+            .or_insert_with(|| Scope {
+                name: match &device.port {
+                    Some(port) => format!("Microscope on port {port}"),
+                    None => device.name.clone(),
+                },
+                ..Scope::default()
+            })
+    }
+}
+
+/// Decides which device each slot shows. A saved device always wins its slot;
+/// spare microscopes fill the gaps. Other cameras are only used when chosen.
+pub fn assign(saved: &[Option<String>; 2], devices: &[Device]) -> [Option<Device>; 2] {
+    let mut chosen = saved
+        .each_ref()
+        .map(|link| devices.iter().find(|d| Some(&d.link) == link.as_ref()));
+    if let [Some(a), Some(b)] = chosen
+        && a.link == b.link
+    {
+        chosen[1] = None;
+    }
+    for i in 0..2 {
+        if chosen[i].is_none() {
+            let other = chosen[1 - i].map(|d| &d.link);
+            chosen[i] = devices
+                .iter()
+                .find(|d| d.is_microscope() && Some(&d.link) != other);
+        }
+    }
+    chosen.map(|d| d.cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(name: &str, link: &str) -> Device {
+        Device {
+            name: name.into(),
+            link: link.into(),
+            port: None,
+        }
+    }
+
+    fn links(saved: [Option<&str>; 2], devices: &[Device]) -> [Option<String>; 2] {
+        assign(&saved.map(|s| s.map(String::from)), devices).map(|d| d.map(|d| d.link))
+    }
+
+    #[test]
+    fn slots_follow_saved_devices() {
+        let all = [
+            device("Webcam", "w"),
+            device("USB Microscope", "x"),
+            device("USB Microscope", "y"),
+        ];
+        let some = |a: &str, b: &str| [Some(a.into()), Some(b.into())];
+        assert_eq!(links([None, None], &all), some("x", "y"));
+        assert_eq!(links([Some("y"), Some("x")], &all), some("y", "x"));
+        assert_eq!(links([Some("w"), None], &all), some("w", "x"));
+        // Moved to another socket: the new link fills the vacant slot.
+        assert_eq!(links([Some("gone"), Some("x")], &all), some("y", "x"));
+        // The remaining microscope keeps its letter, and a webcam stays off.
+        assert_eq!(
+            links([Some("x"), Some("y")], &[all[0].clone(), all[2].clone()]),
+            [None, Some("y".into())]
+        );
+        assert_eq!(links([Some("x"), Some("x")], &all), some("x", "y"));
+    }
+
+    #[test]
+    fn settings_survive_a_round_trip_and_missing_fields() {
+        let mut settings = Settings::default();
+        settings.scope(&device("USB Microscope", "x")).name = "Top".into();
+        settings.split = 0.25;
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(serde_json::from_str::<Settings>(&json).unwrap() == settings);
+        assert!(serde_json::from_str::<Settings>("{}").unwrap() == Settings::default());
+    }
+}
