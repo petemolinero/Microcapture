@@ -9,12 +9,16 @@ description = "A dual USB microscope viewer for Windows"
 anyhow = "1"
 dirs = "6"
 eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 png = "0.18"
 windows = { version = "0.61", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_SystemInformation",
 ] }
 winreg = "0.55"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.dev]
 debug = 0
