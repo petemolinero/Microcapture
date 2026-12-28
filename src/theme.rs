@@ -736,7 +736,7 @@ pub fn segmented<T: Copy + PartialEq>(
                 Some(_) => part.min.x + 31.0,
                 None => middle.x - text.size().x / 2.0,
             };
-            let at = pos2(x, middle.y - text.size().y / 2.0);
+            let at = pos2(x, (middle.y - text.size().y / 2.0).floor());
             painter.galley_with_override_text_color(at, text, color);
         }
         if response.clicked() {
