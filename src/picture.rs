@@ -152,22 +152,26 @@ pub fn combined(
     (b, b_turn): (&ColorImage, Orientation),
     alignment: Alignment,
     mix: Mix,
+    // How much of the hidden picture shows through a split; 0 hides it.
+    onion: f32,
 ) -> ColorImage {
     let (a_size, b_size) = (a_turn.size(a.size), b_turn.size(b.size));
     render(a_size, |p| {
+        let side = |shows_b| if shows_b { 1.0 - onion } else { onion };
         let amount = match mix {
-            Mix::LeftRight(x) => (p.x >= x) as u8 as f32,
-            Mix::TopBottom(y) => (p.y >= y) as u8 as f32,
+            Mix::LeftRight(x) => side(p.x >= x),
+            Mix::TopBottom(y) => side(p.y >= y),
             Mix::Blend(amount) => amount,
         };
+        let see_through = onion > 0.0 || matches!(mix, Mix::Blend(_));
         let on_b = alignment.unplace(p, b_size, a_size);
         let covered = (0.0..=1.0).contains(&on_b.x) && (0.0..=1.0).contains(&on_b.y);
-        match mix {
-            // Beyond B's edge a blend shows A, and a split shows nothing.
-            Mix::Blend(_) if !covered => sample(a, a_turn.source(p)),
+        match covered {
+            // Beyond B's edge A shows through, unless the split is opaque.
+            false if see_through => sample(a, a_turn.source(p)),
             _ if amount == 0.0 => sample(a, a_turn.source(p)),
-            _ if !covered => [0.0; 3],
-            _ => {
+            false => [0.0; 3],
+            true => {
                 let front = sample(b, b_turn.source(on_b));
                 if amount == 1.0 {
                     return front;
@@ -254,12 +258,39 @@ mod tests {
     fn splits_put_a_first() {
         let (a, b) = (picture([4, 2], &[10; 8]), picture([4, 2], &[20; 8]));
         let up = Orientation::default();
-        let mix = |mix| values(&combined((&a, up), (&b, up), Alignment::default(), mix));
+        let mix = |mix| {
+            values(&combined(
+                (&a, up),
+                (&b, up),
+                Alignment::default(),
+                mix,
+                0.0,
+            ))
+        };
         assert_eq!(mix(Mix::LeftRight(0.25)), [10, 20, 20, 20, 10, 20, 20, 20]);
         assert_eq!(mix(Mix::TopBottom(0.5)), [10, 10, 10, 10, 20, 20, 20, 20]);
         assert_eq!(mix(Mix::Blend(0.5)), [15; 8]);
         assert_eq!(mix(Mix::LeftRight(1.0)), [10; 8]);
         assert_eq!(mix(Mix::LeftRight(0.0)), [20; 8]);
+    }
+
+    #[test]
+    fn onion_skin_shows_the_hidden_picture_faintly() {
+        let (a, b) = (picture([4, 1], &[100; 4]), picture([4, 1], &[200; 4]));
+        let up = Orientation::default();
+        let mix =
+            |alignment, mix, onion| values(&combined((&a, up), (&b, up), alignment, mix, onion));
+        let centered = Alignment::default();
+        let half = Mix::LeftRight(0.5);
+        assert_eq!(mix(centered, half, 0.2), [120, 120, 180, 180]);
+        assert_eq!(mix(centered, half, 0.5), [150; 4]);
+        // Beyond B's edge an onion skin shows A, where a plain split is empty.
+        let moved = Alignment {
+            offset: [-0.25, 0.0],
+            ..centered
+        };
+        assert_eq!(mix(moved, half, 0.2), [120, 120, 180, 100]);
+        assert_eq!(mix(moved, half, 0.0), [100, 100, 200, 0]);
     }
 
     #[test]

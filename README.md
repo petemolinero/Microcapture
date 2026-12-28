@@ -5,6 +5,7 @@ A Windows viewer for two USB microscopes.
 - **Live feeds** shows both microscopes side by side.
 - **Compare** overlays them. Drag the divider, or the slider below, to reveal
   one or the other. It can also split top to bottom, or blend the two.
+  **Onion skin** lets the hidden microscope show faintly through the split.
 
 Each microscope has a letter, a color and a name you can edit. The microscopes
 report identical names to Windows, so the USB port tells them apart. Settings
@@ -21,6 +22,7 @@ belong to the port: a microscope moved to another port appears as a new one.
 | Freeze or resume both | `Space` |
 | Save both, or the comparison | `S` |
 | Move the divider | Arrow keys |
+| Onion skin on or off | `O` in Compare |
 
 **Align B** moves, resizes and turns B so it lines up with A. While it is on,
 dragging and the arrow keys move B instead of the divider.

@@ -42,6 +42,10 @@ pub struct Settings {
     pub tab: Tab,
     pub reveal: Reveal,
     pub split: f32,
+    /// Whether the hidden microscope shows faintly through a split.
+    pub onion: bool,
+    /// How strongly it shows, up to an even mix at 0.5.
+    pub onion_strength: f32,
     pub alignment: Alignment,
 }
 
@@ -53,6 +57,8 @@ impl Default for Settings {
             tab: Tab::Live,
             reveal: Reveal::LeftRight,
             split: 0.5,
+            onion: false,
+            onion_strength: 0.3,
             alignment: Alignment::default(),
         }
     }
@@ -161,8 +167,12 @@ mod tests {
         let mut settings = Settings::default();
         settings.scope(&device("USB Microscope", "x")).name = "Top".into();
         settings.split = 0.25;
+        settings.onion = true;
         let json = serde_json::to_string(&settings).unwrap();
         assert!(serde_json::from_str::<Settings>(&json).unwrap() == settings);
         assert!(serde_json::from_str::<Settings>("{}").unwrap() == Settings::default());
+        // Files written before onion skinning keep their other choices.
+        let old = serde_json::from_str::<Settings>(r#"{"split":0.25}"#).unwrap();
+        assert!(old.split == 0.25 && !old.onion && old.onion_strength == 0.3);
     }
 }

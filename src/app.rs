@@ -229,13 +229,22 @@ impl App {
         }
     }
 
+    /// How much of the hidden microscope shows through the split.
+    fn onion(&self) -> f32 {
+        if self.settings.onion && self.settings.reveal != Reveal::Blend {
+            self.settings.onion_strength.clamp(0.0, 0.5)
+        } else {
+            0.0
+        }
+    }
+
     fn save_comparison(&self, ctx: &Context) {
         if let [Some(a), Some(b)] = self.feeds.each_ref().map(|f| f.image.clone()) {
             let (a_turn, b_turn) = (self.orientation(0), self.orientation(1));
-            let (alignment, mix) = (self.settings.alignment, self.mix);
+            let (alignment, mix, onion) = (self.settings.alignment, self.mix, self.onion());
             let label = format!("Compare_{}_{}", self.name(0), self.name(1));
             self.save(label, ctx, move || {
-                picture::combined((&a, a_turn), (&b, b_turn), alignment, mix)
+                picture::combined((&a, a_turn), (&b, b_turn), alignment, mix, onion)
             });
         }
     }
@@ -334,6 +343,9 @@ impl App {
             self.snapshot(ctx);
         }
         if self.settings.tab == Tab::Compare {
+            if pressed(Key::O) && self.settings.reveal != Reveal::Blend {
+                self.settings.onion = !self.settings.onion;
+            }
             let step = |less, more| pressed(more) as i8 as f32 - pressed(less) as i8 as f32;
             let step = vec2(
                 step(Key::ArrowLeft, Key::ArrowRight),
@@ -413,9 +425,15 @@ impl App {
                         }
                         Tab::Compare => "Drag to reveal, right-drag to pan",
                     };
-                    ui.weak(format!(
-                        "Scroll to zoom, double-click to reset.  {drag}.  Keys: 1 / 2 tabs, Space freeze, S save, X swap"
-                    ));
+                    let onion = match self.settings.tab {
+                        Tab::Live => "",
+                        Tab::Compare => ", O onion skin",
+                    };
+                    ui.add(Label::new(RichText::new(format!(
+                        "Scroll to zoom, double-click to reset.  {drag}.  Keys: 1 / 2 tabs, Space freeze, S save, X swap{onion}"
+                    )).weak())
+                    .truncate(),
+                    );
                 }
             };
         });
@@ -578,7 +596,8 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
             badge(ui.painter(), rect, 1);
         });
-        ui.horizontal(|ui| {
+        // Wraps in a narrow window once the alignment controls are open.
+        ui.horizontal_wrapped(|ui| {
             for (reveal, text) in [
                 (Reveal::LeftRight, "Left / right"),
                 (Reveal::TopBottom, "Top / bottom"),
@@ -588,6 +607,23 @@ impl App {
             }
             if ui.button("Center").clicked() {
                 self.settings.split = 0.5;
+            }
+            ui.separator();
+            // A blend already shows both microscopes everywhere.
+            ui.add_enabled_ui(self.settings.reveal != Reveal::Blend, |ui| {
+                ui.toggle_value(&mut self.settings.onion, "Onion skin")
+                    .on_hover_text("Show the hidden microscope faintly through the other (O)")
+                    .on_disabled_hover_text("Blend already shows both microscopes");
+            });
+            if self.onion() > 0.0 {
+                ui.spacing_mut().slider_width = 110.0;
+                let mut percent = self.settings.onion_strength * 100.0;
+                let slider = Slider::new(&mut percent, 5.0..=50.0)
+                    .fixed_decimals(0)
+                    .suffix("%");
+                if ui.add(slider).changed() {
+                    self.settings.onion_strength = percent / 100.0;
+                }
             }
             ui.separator();
             ui.toggle_value(&mut self.aligning, "Align B")
@@ -684,16 +720,29 @@ impl App {
         let alignment = self.settings.alignment;
         let blending = reveal == Reveal::Blend;
         let [a, b] = self.feeds.each_ref().map(|f| f.texture.as_ref());
+        // Seeing through needs both pictures; one alone is drawn normally.
+        let onion = if a.is_some() && b.is_some() {
+            self.onion()
+        } else {
+            0.0
+        };
         if let Some(texture) = a {
             let corners = corners(canvas, |p| p);
-            let painter = painter.with_clip_rect(a_area);
+            let area = if onion > 0.0 { visible } else { a_area };
+            let painter = painter.with_clip_rect(area);
             draw(&painter, texture, corners, self.orientation(0), 1.0);
         }
         if let Some(texture) = b {
             let corners = corners(canvas, |p| alignment.place(p, b_size, a_size));
-            let painter = painter.with_clip_rect(b_area);
-            let opacity = if blending { split } else { 1.0 };
-            draw(&painter, texture, corners, self.orientation(1), opacity);
+            let opacity = if blending { split } else { 1.0 - onion };
+            let mut layers = vec![(b_area, opacity)];
+            if onion > 0.0 {
+                layers.push((a_area, onion));
+            }
+            for (area, opacity) in layers {
+                let painter = painter.with_clip_rect(area);
+                draw(&painter, texture, corners, self.orientation(1), opacity);
+            }
         }
         for (slot, missing) in [a.is_none(), b.is_none()].into_iter().enumerate() {
             if missing {
